@@ -1,0 +1,192 @@
+name: Build & Auto Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      custom_notes:
+        description: 'Optional custom release notes'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Storage Backup Files APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant Execute Permission to Gradle Wrapper
+        run: chmod +x gradlew
+
+      - name: Extract App Version Metadata
+        id: meta
+        run: |
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/' | head -n 1)
+          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | sed -E 's/.*=\s*([0-9]+).*/\1/' | head -n 1)
+          VERSION_NAME=${VERSION_NAME:-1.0}
+          VERSION_CODE=${VERSION_CODE:-1}
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RELEASE_TAG="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Signed APK
+        id: build_apk
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          VERSION_NAME="${{ steps.meta.outputs.version_name }}"
+          FINAL_APK_NAME="Storage-Backup-Files-v${VERSION_NAME}.apk"
+          mkdir -p release-output
+
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Building Production Release APK..."
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "${{ runner.temp }}/release-keystore.jks"
+            export KEYSTORE_PATH="${{ runner.temp }}/release-keystore.jks"
+            ./gradlew assembleRelease --no-daemon
+            BUILT_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            BUILD_CHANNEL="Production Release"
+          else
+            echo "Building Signed APK using repository signing keystore..."
+            base64 -d debug.keystore.base64 > debug.keystore
+            ./gradlew assembleDebug --no-daemon
+            BUILT_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            BUILD_CHANNEL="Standard Signed Build"
+          fi
+
+          if [ -z "$BUILT_APK" ] || [ ! -f "$BUILT_APK" ]; then
+            echo "Error: APK build artifact was not generated."
+            exit 1
+          fi
+
+          cp "$BUILT_APK" "release-output/${FINAL_APK_NAME}"
+          APK_SIZE=$(du -h "release-output/${FINAL_APK_NAME}" | cut -f1)
+          APK_SHA256=$(sha256sum "release-output/${FINAL_APK_NAME}" | awk '{print $1}')
+
+          echo "apk_name=${FINAL_APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=release-output/${FINAL_APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "build_channel=${BUILD_CHANNEL}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Stylish Release Description
+        if: github.event_name != 'pull_request'
+        env:
+          CUSTOM_NOTES: ${{ github.event.inputs.custom_notes }}
+        run: |
+          cat << 'EOF' > release-notes.md
+          <div align="center">
+
+          # Storage Backup Files — v${{ steps.meta.outputs.version_name }}
+
+          ### *Smart File Manager, Deep Storage Cleaner & AES-256 Encrypted Backup Suite for Android*
+
+          ![Android](https://img.shields.io/badge/Android-7.0%2B%20(API%2024--36)-3DDC84?style=for-the-badge&logo=android&logoColor=white)
+          ![Kotlin](https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)
+          ![Jetpack Compose](https://img.shields.io/badge/Material%203-Jetpack%20Compose-4285F4?style=for-the-badge)
+          ![AES-256](https://img.shields.io/badge/Security-AES--256%20GCM-FF6D00?style=for-the-badge)
+
+          </div>
+
+          ---
+
+          ## 🌟 About This App
+
+          **Storage Backup Files** delivers a fast, dark-themed Material 3 experience for managing device storage, searching files instantly, reclaiming wasted space, and creating compressed, military-grade encrypted local backups—all backed by **Room**, **Jetpack DataStore**, **Storage Access Framework (SAF)**, and a live **Foreground Service**.
+
+          ### ✨ Key Features Included
+          - **📊 Real-Time Storage Overview:** Live `StatFs` disk telemetry (Total, Used, Free GB) with automatic resume refresh.
+          - **📁 Scoped File Manager & Multi-Select Sheet:** Browse device directories, import via SAF, open/share through `FileProvider`, rename, and safely delete files.
+          - **🔍 Live Debounced Search:** Instant `MediaStore` filtering across **Type**, **Size**, and **Date Range**.
+          - **🍩 Storage Category Analyzer:** Background `Dispatchers.IO` breakdown across Images, Videos, Audio, Documents, APKs, and Others.
+          - **🧹 Deep Storage Cleaner:** Detects Large Files (`>50MB`), SHA-256 Duplicate Files, Old Files (`>90 days`), Unused APKs, and App Cache.
+          - **🔐 AES-256 GCM Backup & Restore:** ZIP compression, `PBKDF2WithHmacSHA256` encryption, Room-backed duplicate hash skipping, pause/resume/cancel controls, and one-tap archive restoration.
+          - **📜 Persistent Backup History & Settings:** Complete audit log (`Completed` / `Failed`) and persisted user preferences via Jetpack DataStore.
+
+          EOF
+
+          if [ -n "$CUSTOM_NOTES" ]; then
+            {
+              echo "### 📝 Release Highlights"
+              echo "$CUSTOM_NOTES"
+              echo ""
+            } >> release-notes.md
+          fi
+
+          cat << 'EOF' >> release-notes.md
+          ---
+
+          ## 📦 Build & Verification Details
+
+          | Property | Value |
+          | :--- | :--- |
+          | **App Name** | Storage Backup Files |
+          | **Package ID** | `com.hmibrahim.storagebackup` |
+          | **Version** | `v${{ steps.meta.outputs.version_name }}` (Build Code `${{ steps.meta.outputs.version_code }}`) |
+          | **APK Asset** | `${{ steps.build_apk.outputs.apk_name }}` |
+          | **File Size** | `${{ steps.build_apk.outputs.apk_size }}` |
+          | **Build Type** | ${{ steps.build_apk.outputs.build_channel }} |
+          | **SHA-256** | `${{ steps.build_apk.outputs.apk_sha256 }}` |
+
+          ### 📲 How to Install
+          1. Download **`${{ steps.build_apk.outputs.apk_name }}`** from the **Assets** section below.
+          2. Open the APK on your Android device (Android 7.0+ / API 24–36).
+          3. Allow installation from your browser or file manager if prompted, and grant storage/notification permissions inside the app.
+
+          > 📄 Full architecture, security specifications, and permission details are available in the attached **`README.md`**.
+          EOF
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build_apk.outputs.apk_name }}
+          path: ${{ steps.build_apk.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: "Storage Backup Files v${{ steps.meta.outputs.version_name }} (Build #${{ github.run_number }})"
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          files: |
+            ${{ steps.build_apk.outputs.apk_path }}
+            README.md
