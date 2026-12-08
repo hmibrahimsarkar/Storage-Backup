@@ -1,0 +1,6 @@
+{
+  "name": "Storage Backup",
+  "description": "Comprehensive storage backup, file management, restore, and cleaner app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
