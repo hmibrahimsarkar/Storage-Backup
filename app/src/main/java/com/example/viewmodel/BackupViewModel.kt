@@ -58,7 +58,82 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
     private val database = AppDatabase.getInstance(application)
     val fileRepository = FileRepository(application)
     val backupRepository = BackupRepository.getInstance(application)
+    val cloudAccountRepository = com.example.cloud.CloudAccountRepository.getInstance(application)
     val settingsDataStore = SettingsDataStore(application)
+
+    // 0. Cloud Accounts
+    val cloudAccounts: StateFlow<List<com.example.data.entity.CloudAccount>> = cloudAccountRepository.accountsFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+    val cloudAccountStatuses = cloudAccountRepository.accountStatuses
+
+    fun getAvailableCloudProviders(): List<com.example.cloud.CloudProviderDescriptor> =
+        cloudAccountRepository.getAvailableProviders()
+
+    fun addCloudAccount(
+        providerId: String,
+        nickname: String,
+        remoteBasePath: String,
+        credentials: Map<String, String> = emptyMap(),
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            when (val res = cloudAccountRepository.addAccount(providerId, nickname, remoteBasePath, credentials)) {
+                is com.example.cloud.CloudResult.Success -> onResult(true, "Cloud account '${res.value.nickname}' added.")
+                is com.example.cloud.CloudResult.Failure -> onResult(false, res.error.message)
+            }
+        }
+    }
+
+    fun testCloudConnection(
+        account: com.example.data.entity.CloudAccount,
+        onResult: ((Boolean, String) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            when (val res = cloudAccountRepository.testConnection(account)) {
+                is com.example.cloud.CloudResult.Success -> {
+                    onResult?.invoke(true, "Connected: ${res.value.accountName}")
+                }
+                is com.example.cloud.CloudResult.Failure -> {
+                    onResult?.invoke(false, res.error.message)
+                }
+            }
+        }
+    }
+
+    fun renameCloudAccount(
+        accountId: Long,
+        newNickname: String,
+        onResult: ((Boolean, String) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            when (val res = cloudAccountRepository.renameAccount(accountId, newNickname)) {
+                is com.example.cloud.CloudResult.Success -> onResult?.invoke(true, "Renamed account")
+                is com.example.cloud.CloudResult.Failure -> onResult?.invoke(false, res.error.message)
+            }
+        }
+    }
+
+    fun setDefaultCloudAccount(accountId: Long) {
+        viewModelScope.launch {
+            cloudAccountRepository.setDefaultAccount(accountId)
+        }
+    }
+
+    fun setCloudAccountEnabled(accountId: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            cloudAccountRepository.setAccountEnabled(accountId, enabled)
+        }
+    }
+
+    fun deleteCloudAccount(account: com.example.data.entity.CloudAccount) {
+        viewModelScope.launch {
+            cloudAccountRepository.deleteAccount(account)
+        }
+    }
 
     // User persisted settings
     val userSettings: StateFlow<UserSettings> = settingsDataStore.settingsFlow

@@ -1,6 +1,6 @@
 <div align="center">
 
-# Storage Backup Files
+# Storage Backup
 
 ### *Next-Generation Android Storage Manager, AES-256 Encrypted Backup Engine & Smart Cleaner*
 
@@ -13,7 +13,7 @@
 </p>
 
 <p>
-  <strong>Storage Backup Files</strong> is a sleek, cyber-violet Material 3 Android utility engineered for real-time storage telemetry, deep file management, SHA-256 duplicate cleanup, and military-grade encrypted local backups powered by Jetpack Compose, Room, DataStore, and Foreground Services.
+  <strong>Storage Backup</strong> is a sleek, cyber-violet Material 3 Android utility engineered for real-time storage telemetry, deep file management, SHA-256 duplicate cleanup, and military-grade encrypted local backups powered by Jetpack Compose, Room, DataStore, and Foreground Services.
 </p>
 
 </div>
@@ -133,7 +133,7 @@ Out of the box, CI signs builds cleanly using the repository's deterministic key
 
 ```bash
 git clone <your-repo-url>
-cd Storage-Backup-Files
+cd Storage-Backup
 ./gradlew assembleDebug
 ```
 

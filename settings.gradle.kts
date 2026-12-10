@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Storage Backup Files"
+rootProject.name = "Storage Backup"
 
 include(":app")

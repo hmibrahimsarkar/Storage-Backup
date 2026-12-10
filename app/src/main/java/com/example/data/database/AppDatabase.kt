@@ -7,18 +7,28 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.dao.BackupDao
+import com.example.data.dao.CloudAccountDao
 import com.example.data.entity.BackedUpFileHash
+import com.example.data.entity.BackupDestination
 import com.example.data.entity.BackupRecord
+import com.example.data.entity.CloudAccount
 import com.example.data.entity.SmartBackupEntry
 
 @Database(
-    entities = [BackupRecord::class, BackedUpFileHash::class, SmartBackupEntry::class],
-    version = 2,
+    entities = [
+        BackupRecord::class,
+        BackedUpFileHash::class,
+        SmartBackupEntry::class,
+        CloudAccount::class,
+        BackupDestination::class
+    ],
+    version = 3,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
 
     abstract fun backupDao(): BackupDao
+    abstract fun cloudAccountDao(): CloudAccountDao
 
     companion object {
         @Volatile
@@ -30,7 +40,8 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_backed_up_file_hashes_destinationKey ON backed_up_file_hashes(destinationKey)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_backed_up_file_hashes_hash_destinationKey ON backed_up_file_hashes(hash, destinationKey)")
 
-                db.execSQL("""
+                db.execSQL(
+                    """
                     CREATE TABLE IF NOT EXISTS smart_backup_index (
                         filePath TEXT NOT NULL,
                         fileSize INTEGER NOT NULL,
@@ -40,8 +51,44 @@ abstract class AppDatabase : RoomDatabase() {
                         lastBackupTimestamp INTEGER NOT NULL,
                         PRIMARY KEY(filePath)
                     )
-                """.trimIndent())
+                    """.trimIndent()
+                )
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_smart_backup_index_destinationKey ON smart_backup_index(destinationKey)")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cloud_accounts` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `nickname` TEXT NOT NULL,
+                        `remoteBasePath` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `isDefault` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `backup_destinations` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `backupRecordId` INTEGER NOT NULL,
+                        `cloudAccountId` INTEGER,
+                        `destinationType` TEXT NOT NULL,
+                        `state` TEXT NOT NULL,
+                        `bytesUploaded` INTEGER NOT NULL,
+                        `remotePath` TEXT NOT NULL,
+                        `lastError` TEXT,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_backup_destinations_backupRecordId` ON `backup_destinations` (`backupRecordId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_backup_destinations_cloudAccountId` ON `backup_destinations` (`cloudAccountId`)")
             }
         }
 
@@ -52,7 +99,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "storage_backup_database"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                 INSTANCE = instance
                 instance

@@ -60,4 +60,19 @@ interface BackupDao {
 
     @Query("DELETE FROM smart_backup_index WHERE destinationKey = :destinationKey")
     suspend fun clearSmartBackupForDestination(destinationKey: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertDestination(destination: com.example.data.entity.BackupDestination): Long
+
+    @Update
+    suspend fun updateDestination(destination: com.example.data.entity.BackupDestination)
+
+    @Query("SELECT * FROM backup_destinations WHERE backupRecordId = :backupRecordId ORDER BY id ASC")
+    fun getDestinationsForBackup(backupRecordId: Long): Flow<List<com.example.data.entity.BackupDestination>>
+
+    @Query("SELECT * FROM backup_destinations WHERE backupRecordId = :backupRecordId ORDER BY id ASC")
+    suspend fun getDestinationsForBackupOnce(backupRecordId: Long): List<com.example.data.entity.BackupDestination>
+
+    @Query("DELETE FROM backup_destinations WHERE backupRecordId = :backupRecordId")
+    suspend fun deleteDestinationsForBackup(backupRecordId: Long)
 }

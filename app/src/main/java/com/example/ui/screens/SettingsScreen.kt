@@ -111,7 +111,10 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val userSettings by viewModel.userSettings.collectAsState()
 
+    val cloudAccounts by viewModel.cloudAccounts.collectAsState()
+
     var showGeneralDialog by remember { mutableStateOf(false) }
+    var showBackupSettingsDialog by remember { mutableStateOf(false) }
     var showStorageDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showSecurityDialog by remember { mutableStateOf(false) }
@@ -159,7 +162,7 @@ fun SettingsScreen(
         SettingGroupItem(
             2,
             "Backup Settings",
-            "Target: ${userSettings.defaultBackupPathName}",
+            "Local folder & Cloud accounts (${cloudAccounts.size} linked)",
             Icons.Filled.CloudSync,
             SecondaryBlue,
             Color(0xFF1E2856)
@@ -405,7 +408,7 @@ fun SettingsScreen(
                             .clickable {
                                 when (setting.id) {
                                     1 -> showGeneralDialog = true
-                                    2 -> folderTreeLauncher.launch(null)
+                                    2 -> showBackupSettingsDialog = true
                                     3 -> {
                                         scope.launch {
                                             viewModel.settingsDataStore.setNotificationsEnabled(!userSettings.isNotificationsEnabled)
@@ -584,6 +587,79 @@ fun SettingsScreen(
                 confirmButton = {
                     TextButton(onClick = { showGeneralDialog = false }) {
                         Text("Done", color = PrimaryPurple, fontWeight = FontWeight.Bold)
+                    }
+                },
+                containerColor = SurfaceDark
+            )
+        }
+
+        // 1b. Backup Settings Dialog (Local SAF Folder + Cloud Accounts)
+        if (showBackupSettingsDialog) {
+            AlertDialog(
+                onDismissRequest = { showBackupSettingsDialog = false },
+                title = { Text("Backup Settings", color = TextPrimary, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    showBackupSettingsDialog = false
+                                    folderTreeLauncher.launch(null)
+                                }
+                                .testTag("settings_choose_local_folder"),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.Storage, contentDescription = null, tint = SecondaryBlue)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Local Backup Folder", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                    Text(userSettings.defaultBackupPathName, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                                }
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextTertiary)
+                            }
+                        }
+
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    showBackupSettingsDialog = false
+                                    navController.navigate(com.example.model.Screen.CloudAccounts.route)
+                                }
+                                .testTag("settings_manage_cloud_accounts"),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.CloudSync, contentDescription = null, tint = PrimaryPurple)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Cloud Accounts", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = if (cloudAccounts.isEmpty()) "No accounts connected" else "${cloudAccounts.size} connected account(s)",
+                                        color = TextSecondary,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextTertiary)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showBackupSettingsDialog = false }) {
+                        Text("Close", color = PrimaryPurple, fontWeight = FontWeight.Bold)
                     }
                 },
                 containerColor = SurfaceDark

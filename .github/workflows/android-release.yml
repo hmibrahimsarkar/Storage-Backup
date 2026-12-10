@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Storage Backup Files APK
+    name: Build Storage Backup APK
     runs-on: ubuntu-latest
 
     steps:
@@ -81,18 +81,18 @@ jobs:
       - name: Build Signed APK
         id: build_apk
         env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VERSION_NAME="${{ steps.meta.outputs.version_name }}"
-          FINAL_APK_NAME="Storage-Backup-Files-v${VERSION_NAME}.apk"
+          FINAL_APK_NAME="Storage-Backup-v${VERSION_NAME}.apk"
           mkdir -p release-output
 
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "Building Production Release APK..."
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "${{ runner.temp }}/release-keystore.jks"
-            export KEYSTORE_PATH="${{ runner.temp }}/release-keystore.jks"
+            echo "$KEYSTORE_BASE64" | base64 -d > "${{ runner.temp }}/storagebackup-key.jks"
+            export KEYSTORE_PATH="${{ runner.temp }}/storagebackup-key.jks"
             ./gradlew assembleRelease --no-daemon
             BUILT_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
             BUILD_CHANNEL="Production Release"
@@ -127,7 +127,7 @@ jobs:
           cat << 'EOF' > release-notes.md
           <div align="center">
 
-          # Storage Backup Files — v${{ steps.meta.outputs.version_name }}
+          # Storage Backup — v${{ steps.meta.outputs.version_name }}
 
           ### *Smart File Manager, Deep Storage Cleaner & AES-256 Encrypted Backup Suite for Android*
 
@@ -142,7 +142,7 @@ jobs:
 
           ## 🌟 About This App
 
-          **Storage Backup Files** delivers a fast, dark-themed Material 3 experience for managing device storage, searching files instantly, reclaiming wasted space, and creating compressed, military-grade encrypted local backups—all backed by **Room**, **Jetpack DataStore**, **Storage Access Framework (SAF)**, and a live **Foreground Service**.
+          **Storage Backup** delivers a fast, dark-themed Material 3 experience for managing device storage, searching files instantly, reclaiming wasted space, and creating compressed, military-grade encrypted local backups—all backed by **Room**, **Jetpack DataStore**, **Storage Access Framework (SAF)**, and a live **Foreground Service**.
 
           ### ✨ Key Features Included
           - **📊 Real-Time Storage Overview:** Live `StatFs` disk telemetry (Total, Used, Free GB) with automatic resume refresh.
@@ -170,7 +170,7 @@ jobs:
 
           | Property | Value |
           | :--- | :--- |
-          | **App Name** | Storage Backup Files |
+          | **App Name** | Storage Backup |
           | **Package ID** | `com.hmibrahim.storagebackup` |
           | **Version** | `v${{ steps.meta.outputs.version_name }}` (Build Code `${{ steps.meta.outputs.version_code }}`) |
           | **APK Asset** | `${{ steps.build_apk.outputs.apk_name }}` |
@@ -200,7 +200,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.meta.outputs.release_tag }}
-          name: "Storage Backup Files v${{ steps.meta.outputs.version_name }} (Build #${{ github.run_number }})"
+          name: "Storage Backup v${{ steps.meta.outputs.version_name }} (Build #${{ github.run_number }})"
           body_path: release-notes.md
           draft: false
           prerelease: false

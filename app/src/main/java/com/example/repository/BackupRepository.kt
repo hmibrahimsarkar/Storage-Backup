@@ -137,8 +137,9 @@ class BackupRepository(
         backupDao.getBackupRecordsByDestination(type)
 
     suspend fun deleteRecord(id: Long) = withContext(Dispatchers.IO) {
-        // Scoped hash deletion so deleting a backup does not wrongly skip files
+        // Scoped hash and destination deletion so deleting a backup cleans up related metadata
         backupDao.deleteHashesForBackupRecord(id)
+        backupDao.deleteDestinationsForBackup(id)
         backupDao.deleteBackupRecordById(id)
     }
 
@@ -593,6 +594,18 @@ class BackupRepository(
             )
 
             val recordId = backupDao.insertBackupRecord(record)
+            backupDao.insertDestination(
+                com.example.data.entity.BackupDestination(
+                    backupRecordId = recordId,
+                    cloudAccountId = null,
+                    destinationType = com.example.data.entity.BackupDestination.TYPE_LOCAL,
+                    state = com.example.data.entity.BackupDestination.STATE_COMPLETED,
+                    bytesUploaded = totalBytesProcessed,
+                    remotePath = targetFolder.uri.toString(),
+                    lastError = null,
+                    updatedAt = timestamp
+                )
+            )
             if (savedHashes.isNotEmpty()) {
                 val hashesWithId = savedHashes.map { it.copy(backupRecordId = recordId) }
                 backupDao.insertFileHashes(hashesWithId)

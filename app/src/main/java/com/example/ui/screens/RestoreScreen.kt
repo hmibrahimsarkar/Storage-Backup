@@ -101,6 +101,7 @@ fun RestoreScreen(
     val context = LocalContext.current
     var selectedTabIndex by remember { mutableIntStateOf(0) }
     val allBackups by viewModel.restoreBackups.collectAsState()
+    val cloudAccounts by viewModel.cloudAccounts.collectAsState()
 
     val tabs = listOf("All Backups", "Local", "Cloud")
 
@@ -212,6 +213,75 @@ fun RestoreScreen(
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
+
+                if (selectedTabIndex == 2) {
+                    val defaultCloud = cloudAccounts.firstOrNull { it.isDefault } ?: cloudAccounts.firstOrNull()
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { navController.navigate(Screen.CloudAccounts.route) }
+                            .testTag("restore_cloud_accounts_card"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                        border = CardDefaults.outlinedCardBorder().copy(
+                            brush = Brush.linearGradient(listOf(PrimaryPurple.copy(alpha = 0.6f), Color.Transparent))
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF27214E)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CloudUpload,
+                                        contentDescription = null,
+                                        tint = PrimaryPurple,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = "Cloud Accounts",
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextPrimary
+                                        )
+                                    )
+                                    Text(
+                                        text = if (defaultCloud != null) {
+                                            "${cloudAccounts.size} linked • Default: ${defaultCloud.nickname}"
+                                        } else {
+                                            "Connect a cloud storage account"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = { navController.navigate(Screen.CloudAccounts.route) },
+                                modifier = Modifier.testTag("restore_manage_cloud_accounts_button")
+                            ) {
+                                Text("Manage", color = PrimaryPurple, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
 
                 // 2. LazyColumn of backup cards
                 LazyColumn(

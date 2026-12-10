@@ -28,6 +28,7 @@ import com.example.model.Screen
 import com.example.ui.screens.BackupHistoryScreen
 import com.example.ui.screens.BackupProgressScreen
 import com.example.ui.screens.BackupTypeScreen
+import com.example.ui.screens.CloudAccountsScreen
 import com.example.ui.screens.FileManagerScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.RestoreScreen
@@ -198,6 +199,13 @@ fun AppNavGraph(
                 viewModel = viewModel,
                 bottomBar = bottomBar,
                 showBackArrow = false
+            )
+        }
+
+        composable(Screen.CloudAccounts.route) {
+            CloudAccountsScreen(
+                navController = navController,
+                viewModel = viewModel
             )
         }
     }

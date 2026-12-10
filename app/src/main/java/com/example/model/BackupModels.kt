@@ -13,6 +13,7 @@ sealed class Screen(val route: String) {
     data object StorageAnalyzer : Screen("storage_analyzer")
     data object StorageCleaner : Screen("storage_cleaner")
     data object Settings : Screen("settings")
+    data object CloudAccounts : Screen("cloud_accounts")
 }
 
 data class BackupItem(
