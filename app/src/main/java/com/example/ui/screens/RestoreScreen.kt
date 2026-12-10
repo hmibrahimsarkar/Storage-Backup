@@ -115,6 +115,7 @@ fun RestoreScreen(
     var restoreResultDialog by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     var selectedBackupForDetails by remember { mutableStateOf<BackupItem?>(null) }
+    var restoreFailedChipDialog by remember { mutableStateOf<Pair<BackupItem, com.example.model.DestinationChipStatus>?>(null) }
     var restoreTargetBackup by remember { mutableStateOf<BackupItem?>(null) }
     var restorePasswordInput by remember { mutableStateOf("") }
     var showRestorePassword by remember { mutableStateOf(false) }
@@ -295,6 +296,24 @@ fun RestoreScreen(
                             item = backup,
                             onRestore = {
                                 restoreTargetBackup = backup
+                            },
+                            onUploadNow = {
+                                viewModel.uploadBackupNow(backup.id) { _, msg ->
+                                    (context as? android.app.Activity)?.runOnUiThread {
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onRetryUpload = {
+                                viewModel.retryBackupUploads(backup.id)
+                                Toast.makeText(context, "Retrying upload for '${backup.name}'", Toast.LENGTH_SHORT).show()
+                            },
+                            onCancelUpload = {
+                                viewModel.cancelBackupUpload(backup.id)
+                                Toast.makeText(context, "Cancelled upload for '${backup.name}'", Toast.LENGTH_SHORT).show()
+                            },
+                            onFailedChipClick = { chip ->
+                                restoreFailedChipDialog = backup to chip
                             },
                             onDelete = {
                                 viewModel.deleteBackup(backup.id)
@@ -588,6 +607,57 @@ fun RestoreScreen(
                 containerColor = SurfaceDark
             )
         }
+
+        restoreFailedChipDialog?.let { (backup, chip) ->
+            AlertDialog(
+                onDismissRequest = { restoreFailedChipDialog = null },
+                title = {
+                    Text(
+                        text = "${chip.label} Upload Failed",
+                        color = ErrorRed,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Backup: ${backup.name}",
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = chip.errorMessage?.ifBlank { "Cloud upload failed." } ?: "Cloud upload failed.",
+                            color = TextSecondary
+                        )
+                        if (chip.retryCount > 0) {
+                            Text(
+                                text = "Retry attempts: ${chip.retryCount}",
+                                color = TextTertiary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            viewModel.retryBackupUploads(backup.id)
+                            restoreFailedChipDialog = null
+                            Toast.makeText(context, "Retry queued for '${backup.name}'", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.testTag("restore_retry_upload_button")
+                    ) {
+                        Text("Retry", color = PrimaryPurple, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { restoreFailedChipDialog = null }) {
+                        Text("Close", color = TextSecondary)
+                    }
+                },
+                containerColor = SurfaceDark
+            )
+        }
     }
 }
 
@@ -595,10 +665,18 @@ fun RestoreScreen(
 fun RestoreBackupCard(
     item: BackupItem,
     onRestore: () -> Unit,
+    onUploadNow: () -> Unit,
+    onRetryUpload: () -> Unit,
+    onCancelUpload: () -> Unit,
+    onFailedChipClick: (com.example.model.DestinationChipStatus) -> Unit,
     onDelete: () -> Unit,
     onDetails: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val hasFailedOrCancelled = item.destinationStatuses.any {
+        it.state == com.example.model.DestinationSyncState.FAILED ||
+            it.state == com.example.model.DestinationSyncState.CANCELLED
+    }
 
     Card(
         modifier = Modifier
@@ -609,126 +687,193 @@ fun RestoreBackupCard(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(OutlineColor, Color.Transparent)))
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (item.isCloud) Color(0xFF27214E) else Color(0xFF1B2A52)),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = if (item.isCloud) Icons.Filled.CloudUpload else Icons.Filled.Storage,
-                    contentDescription = null,
-                    tint = if (item.isCloud) PrimaryPurple else SecondaryBlue,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.width(14.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.name,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary
-                    )
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = item.dateTime,
-                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
-                    )
-                    Text(
-                        text = " • ",
-                        style = MaterialTheme.typography.bodySmall.copy(color = TextTertiary)
-                    )
-                    Text(
-                        text = "${item.fileCount} files",
-                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
-                    )
-                    Text(
-                        text = " • ",
-                        style = MaterialTheme.typography.bodySmall.copy(color = TextTertiary)
-                    )
-                    Text(
-                        text = item.size,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            color = PrimaryPurple,
-                            fontWeight = FontWeight.Bold
-                        )
-                    )
-                }
-            }
-
-            // Trailing 3-dot IconButton showing DropdownMenu
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.testTag("restore_menu_${item.id}")
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (item.isCloud) Color(0xFF27214E) else Color(0xFF1B2A52)),
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "Options",
-                        tint = TextSecondary
+                        imageVector = if (item.isCloud) Icons.Filled.CloudUpload else Icons.Filled.Storage,
+                        contentDescription = null,
+                        tint = if (item.isCloud) PrimaryPurple else SecondaryBlue,
+                        modifier = Modifier.size(24.dp)
                     )
                 }
 
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    modifier = Modifier.background(SurfaceDark)
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Restore", color = TextPrimary) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Restore,
-                                contentDescription = null,
-                                tint = PrimaryPurple
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onRestore()
+                Spacer(modifier = Modifier.width(14.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = item.name,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            ),
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (item.isFullySynced) {
+                            com.example.ui.components.FullySyncedBadge()
                         }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Details", color = TextPrimary) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Info,
-                                contentDescription = null,
-                                tint = SecondaryBlue
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = item.dateTime,
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                        )
+                        Text(
+                            text = " • ",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextTertiary)
+                        )
+                        Text(
+                            text = "${item.fileCount} files",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                        )
+                        Text(
+                            text = " • ",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextTertiary)
+                        )
+                        Text(
+                            text = item.size,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = PrimaryPurple,
+                                fontWeight = FontWeight.Bold
                             )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDetails()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete", color = ErrorRed) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Delete,
-                                contentDescription = null,
-                                tint = ErrorRed
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        }
-                    )
+                        )
+                    }
                 }
+
+                // Trailing 3-dot IconButton showing DropdownMenu
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("restore_menu_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "Options",
+                            tint = TextSecondary
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        modifier = Modifier.background(SurfaceDark)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Restore", color = TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Restore,
+                                    contentDescription = null,
+                                    tint = PrimaryPurple
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onRestore()
+                            }
+                        )
+                        if (item.hasActiveUpload) {
+                            DropdownMenuItem(
+                                text = { Text("Cancel upload", color = ErrorRed) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Delete,
+                                        contentDescription = null,
+                                        tint = ErrorRed
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCancelUpload()
+                                }
+                            )
+                        } else if (hasFailedOrCancelled) {
+                            DropdownMenuItem(
+                                text = { Text("Retry upload", color = PrimaryPurple) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.CloudUpload,
+                                        contentDescription = null,
+                                        tint = PrimaryPurple
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRetryUpload()
+                                }
+                            )
+                        } else if (item.isCompleted && !item.isFullySynced) {
+                            DropdownMenuItem(
+                                text = { Text("Upload now", color = PrimaryPurple) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.CloudUpload,
+                                        contentDescription = null,
+                                        tint = PrimaryPurple
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onUploadNow()
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Details", color = TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Info,
+                                    contentDescription = null,
+                                    tint = SecondaryBlue
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDetails()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = ErrorRed) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = null,
+                                    tint = ErrorRed
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (item.destinationStatuses.isNotEmpty()) {
+                com.example.ui.components.DestinationStatusChipsRow(
+                    chips = item.destinationStatuses,
+                    onFailedChipClick = onFailedChipClick
+                )
             }
         }
     }

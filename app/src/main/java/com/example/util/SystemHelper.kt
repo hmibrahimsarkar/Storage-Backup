@@ -230,6 +230,47 @@ object SystemHelper {
         }
     }
 
+    fun sendActionableCloudErrorNotification(
+        context: Context,
+        notificationId: Int,
+        title: String,
+        message: String,
+        actionLabel: String,
+        targetRoute: String
+    ) {
+        try {
+            createNotificationChannel(context)
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+
+            val deepLinkIntent = Intent(context, com.example.MainActivity::class.java).apply {
+                putExtra(com.example.MainActivity.EXTRA_NAV_ROUTE, targetRoute)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingIntent = android.app.PendingIntent.getActivity(
+                context,
+                notificationId,
+                deepLinkIntent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setContentIntent(pendingIntent)
+                .addAction(android.R.drawable.ic_menu_manage, actionLabel, pendingIntent)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+
+            manager.notify(notificationId, notification)
+        } catch (_: Exception) {
+            // Ignore if notification permission is not granted
+        }
+    }
+
     fun shareText(context: Context, subject: String, text: String) {
         val sendIntent = Intent().apply {
             action = Intent.ACTION_SEND

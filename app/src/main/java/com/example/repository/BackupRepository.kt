@@ -67,7 +67,8 @@ data class RestoreProgressInfo(
 
 class BackupRepository(
     private val context: Context,
-    private val backupDao: BackupDao
+    private val backupDao: BackupDao,
+    private val uploadTaskDao: com.example.data.dao.UploadTaskDao? = null
 ) {
 
     private val _progressState = MutableStateFlow(BackupProgressInfo())
@@ -124,7 +125,7 @@ class BackupRepository(
         fun getInstance(context: Context): BackupRepository {
             return INSTANCE ?: synchronized(this) {
                 val db = AppDatabase.getInstance(context)
-                val repo = BackupRepository(context.applicationContext, db.backupDao())
+                val repo = BackupRepository(context.applicationContext, db.backupDao(), db.uploadTaskDao())
                 INSTANCE = repo
                 repo
             }
@@ -137,7 +138,8 @@ class BackupRepository(
         backupDao.getBackupRecordsByDestination(type)
 
     suspend fun deleteRecord(id: Long) = withContext(Dispatchers.IO) {
-        // Scoped hash and destination deletion so deleting a backup cleans up related metadata
+        // Scoped hash, upload task, and destination deletion so deleting a backup cleans up related metadata
+        uploadTaskDao?.deleteTasksForBackup(id)
         backupDao.deleteHashesForBackupRecord(id)
         backupDao.deleteDestinationsForBackup(id)
         backupDao.deleteBackupRecordById(id)
@@ -320,10 +322,18 @@ class BackupRepository(
         try {
             if (isCompress) {
                 val zipFileName = if (isEncrypt) "$backupName.enc" else "$backupName.zip"
-                val createdDestDoc = targetFolder.createFile("application/octet-stream", zipFileName)
-                    ?: throw IllegalStateException("Could not create destination file: $zipFileName")
+                val createdLocalFile = localFallbackFolder?.let { dir ->
+                    File(dir, zipFileName).apply {
+                        parentFile?.mkdirs()
+                        if (!exists()) createNewFile()
+                    }
+                }
+                val createdDestDoc = if (createdLocalFile != null) {
+                    DocumentFile.fromFile(createdLocalFile)
+                } else {
+                    targetFolder.createFile("application/octet-stream", zipFileName)
+                } ?: throw IllegalStateException("Could not create destination file: $zipFileName")
 
-                val createdLocalFile = localFallbackFolder?.let { File(it, zipFileName) }
                 createdPartialDocs.add(createdDestDoc to createdLocalFile)
 
                 val rawOut: OutputStream = context.contentResolver.openOutputStream(createdDestDoc.uri)
@@ -479,9 +489,18 @@ class BackupRepository(
                     // Pass 2: Stream copy
                     val safeName = buildSafeZipPath(fileItem, usedZipEntryPaths).replace('/', '_')
                     val destName = if (isEncrypt) "$safeName.enc" else safeName
-                    val fileDoc = targetFolder.createFile(fileItem.mimeType, destName)
+                    val localFile = localFallbackFolder?.let { dir ->
+                        File(dir, destName).apply {
+                            parentFile?.mkdirs()
+                            if (!exists()) createNewFile()
+                        }
+                    }
+                    val fileDoc = if (localFile != null) {
+                        DocumentFile.fromFile(localFile)
+                    } else {
+                        targetFolder.createFile(fileItem.mimeType, destName)
+                    }
                     if (fileDoc != null) {
-                        val localFile = localFallbackFolder?.let { File(it, destName) }
                         createdPartialDocs.add(fileDoc to localFile)
 
                         val inStream = openFileInputStream(fileItem)
@@ -580,6 +599,10 @@ class BackupRepository(
                 throw IllegalStateException("Backup cancelled by user")
             }
 
+            val artifactUrisJson = com.example.cloud.BackupManifestGenerator.serializeArtifactUris(
+                createdPartialDocs.mapNotNull { it.first?.uri?.toString() }
+            )
+
             val record = BackupRecord(
                 name = backupName,
                 timestamp = timestamp,
@@ -590,7 +613,8 @@ class BackupRepository(
                 destinationUri = targetFolder.uri.toString(),
                 isEncrypted = isEncrypt,
                 isCompressed = isCompress,
-                errorMessage = null
+                errorMessage = null,
+                artifactUris = artifactUrisJson
             )
 
             val recordId = backupDao.insertBackupRecord(record)

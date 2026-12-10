@@ -16,6 +16,27 @@ sealed class Screen(val route: String) {
     data object CloudAccounts : Screen("cloud_accounts")
 }
 
+enum class DestinationSyncState {
+    QUEUED,
+    UPLOADING,
+    VERIFYING,
+    VERIFIED,
+    FAILED,
+    CANCELLED
+}
+
+data class DestinationChipStatus(
+    val key: String,
+    val label: String,
+    val isCloud: Boolean,
+    val cloudAccountId: Long?,
+    val state: DestinationSyncState,
+    val progressPercent: Int = 0,
+    val errorMessage: String? = null,
+    val retryCount: Int = 0,
+    val nextRetryAt: Long = 0L
+)
+
 data class BackupItem(
     val id: Int,
     val name: String,
@@ -27,7 +48,10 @@ data class BackupItem(
     val dateGroup: String = "Today",
     val destinationUri: String = "",
     val isEncrypted: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val destinationStatuses: List<DestinationChipStatus> = emptyList(),
+    val isFullySynced: Boolean = false,
+    val hasActiveUpload: Boolean = false
 )
 
 enum class CategoryType {

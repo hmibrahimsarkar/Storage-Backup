@@ -73,6 +73,42 @@ interface BackupDao {
     @Query("SELECT * FROM backup_destinations WHERE backupRecordId = :backupRecordId ORDER BY id ASC")
     suspend fun getDestinationsForBackupOnce(backupRecordId: Long): List<com.example.data.entity.BackupDestination>
 
+    @Query("SELECT * FROM backup_destinations ORDER BY id ASC")
+    fun observeAllDestinations(): Flow<List<com.example.data.entity.BackupDestination>>
+
+    @Query("SELECT * FROM backup_destinations WHERE backupRecordId = :backupRecordId AND cloudAccountId = :cloudAccountId LIMIT 1")
+    suspend fun getDestinationForBackupAndAccount(
+        backupRecordId: Long,
+        cloudAccountId: Long
+    ): com.example.data.entity.BackupDestination?
+
+    @Query(
+        """
+        UPDATE backup_destinations
+        SET state = :state, bytesUploaded = :bytesUploaded, lastError = :lastError, updatedAt = :updatedAt
+        WHERE backupRecordId = :backupRecordId AND cloudAccountId = :cloudAccountId
+        """
+    )
+    suspend fun updateCloudDestinationState(
+        backupRecordId: Long,
+        cloudAccountId: Long,
+        state: String,
+        bytesUploaded: Long,
+        lastError: String?,
+        updatedAt: Long
+    )
+
+    @Query(
+        """
+        UPDATE backup_destinations
+        SET state = 'CANCELLED', lastError = 'Cancelled by user', updatedAt = :updatedAt
+        WHERE backupRecordId = :backupRecordId
+          AND destinationType = 'CLOUD'
+          AND state IN ('PENDING', 'IN_PROGRESS')
+        """
+    )
+    suspend fun cancelActiveCloudDestinationsForBackup(backupRecordId: Long, updatedAt: Long)
+
     @Query("DELETE FROM backup_destinations WHERE backupRecordId = :backupRecordId")
     suspend fun deleteDestinationsForBackup(backupRecordId: Long)
 }

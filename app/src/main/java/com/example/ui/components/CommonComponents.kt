@@ -407,3 +407,79 @@ fun BackupItemCard(
         }
     }
 }
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+fun DestinationStatusChipsRow(
+    chips: List<com.example.model.DestinationChipStatus>,
+    onFailedChipClick: (com.example.model.DestinationChipStatus) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (chips.isEmpty()) return
+    androidx.compose.foundation.layout.FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        chips.forEach { chip ->
+            val (bgColor, textColor, statusText) = when (chip.state) {
+                com.example.model.DestinationSyncState.VERIFIED ->
+                    Triple(Color(0xFF163C2E), com.example.ui.theme.SuccessGreen, "Verified")
+                com.example.model.DestinationSyncState.VERIFYING ->
+                    Triple(Color(0xFF1B2E4E), com.example.ui.theme.AccentCyan, "Verifying")
+                com.example.model.DestinationSyncState.UPLOADING ->
+                    Triple(Color(0xFF27214E), PrimaryPurple, "Uploading ${chip.progressPercent}%")
+                com.example.model.DestinationSyncState.QUEUED ->
+                    Triple(Color(0xFF2D2545), TextSecondary, "Queued")
+                com.example.model.DestinationSyncState.FAILED ->
+                    Triple(Color(0xFF401E27), com.example.ui.theme.ErrorRed, "Failed")
+                com.example.model.DestinationSyncState.CANCELLED ->
+                    Triple(Color(0xFF2A2635), TextTertiary, "Cancelled")
+            }
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = bgColor,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .then(
+                        if (chip.state == com.example.model.DestinationSyncState.FAILED) {
+                            Modifier.clickable { onFailedChipClick(chip) }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .testTag("dest_chip_${chip.key}")
+            ) {
+                Text(
+                    text = "${chip.label}: $statusText",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = textColor,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp
+                    ),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun FullySyncedBadge(modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(8.dp),
+        color = Color(0xFF163C2E)
+    ) {
+        Text(
+            text = "Fully synced",
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = com.example.ui.theme.SuccessGreen,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp
+            ),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+    }
+}

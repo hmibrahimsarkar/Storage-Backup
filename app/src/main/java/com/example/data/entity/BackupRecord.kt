@@ -16,5 +16,6 @@ data class BackupRecord(
     val destinationUri: String,
     val isEncrypted: Boolean = false,
     val isCompressed: Boolean = true,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val artifactUris: String = ""
 )

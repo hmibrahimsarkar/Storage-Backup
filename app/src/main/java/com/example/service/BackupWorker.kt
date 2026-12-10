@@ -153,6 +153,16 @@ class BackupWorker(
                     "Backed up ${record?.fileCount ?: 0} files (${formatBytes(record?.sizeBytes ?: 0)})"
                 )
             }
+            if (record != null && settings?.isAutoUploadEnabled != false) {
+                try {
+                    com.example.cloud.CloudUploadManager.getInstance(context)
+                        .enqueueBackupForUpload(
+                            backupRecord = record,
+                            explicitAccountIds = null,
+                            scheduleWorker = true
+                        )
+                } catch (_: Exception) {}
+            }
             Result.success()
         } else {
             val errMsg = backupResult.exceptionOrNull()?.localizedMessage ?: "Backup stopped"

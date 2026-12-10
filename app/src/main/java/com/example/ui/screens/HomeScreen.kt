@@ -73,6 +73,8 @@ fun HomeScreen(
 ) {
     val restoreBackups by viewModel.restoreBackups.collectAsState()
     val deviceStorage by viewModel.deviceStorage.collectAsState()
+    val cloudSyncStats by viewModel.cloudSyncStats.collectAsState()
+    val cloudAccounts by viewModel.cloudAccounts.collectAsState()
     val recentBackups = restoreBackups.take(3)
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -153,13 +155,13 @@ fun HomeScreen(
                     }
                 }
 
-                // 2. Backup Storage summary row
+                // 2. Cloud Backup Space real metrics card
                 item(key = "backup_storage_summary") {
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
-                            .clickable { navController.navigate(Screen.StorageAnalyzer.route) }
+                            .clickable { navController.navigate(Screen.CloudAccounts.route) }
                             .testTag("backup_storage_card"),
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
@@ -172,7 +174,10 @@ fun HomeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Box(
                                     modifier = Modifier
                                         .size(36.dp)
@@ -193,13 +198,29 @@ fun HomeScreen(
                                         text = "Cloud Backup Space",
                                         style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
                                     )
-                                    val totalBackupsCount = recentBackups.size
+                                    val headlineText = when {
+                                        cloudSyncStats.verifiedUploadCount > 0 ->
+                                            "${formatCloudBytes(cloudSyncStats.totalUploadedBytes)} synced (${cloudSyncStats.verifiedUploadCount} verified)"
+                                        cloudSyncStats.activeQueuedCount > 0 ->
+                                            "${cloudSyncStats.activeQueuedCount} upload(s) queued"
+                                        cloudAccounts.isNotEmpty() ->
+                                            "${cloudAccounts.size} cloud account(s) ready"
+                                        else -> "No cloud backups synced yet"
+                                    }
                                     Text(
-                                        text = if (totalBackupsCount > 0) "$totalBackupsCount Backup Archives Saved" else "No Backup Archives",
+                                        text = headlineText,
                                         style = MaterialTheme.typography.bodyMedium.copy(
                                             fontWeight = FontWeight.Bold,
                                             color = TextPrimary
                                         )
+                                    )
+                                    val syncSubtitle = cloudSyncStats.lastSyncTimestamp?.let { ts ->
+                                        val fmt = java.text.SimpleDateFormat("MMM dd, HH:mm", java.util.Locale.getDefault())
+                                        "Last sync: ${fmt.format(java.util.Date(ts))}"
+                                    } ?: if (cloudAccounts.isEmpty()) "Add a cloud account to sync" else "Last sync: Not synced yet"
+                                    Text(
+                                        text = syncSubtitle,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = TextSecondary)
                                     )
                                 }
                             }
@@ -319,5 +340,16 @@ fun HomeScreen(
                 }
             }
         }
+    }
+}
+
+private fun formatCloudBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val df = java.text.DecimalFormat("#.#")
+    return when {
+        bytes >= 1024L * 1024L * 1024L -> "${df.format(bytes.toDouble() / (1024L * 1024L * 1024L))} GB"
+        bytes >= 1024L * 1024L -> "${df.format(bytes.toDouble() / (1024L * 1024L))} MB"
+        bytes >= 1024L -> "${df.format(bytes.toDouble() / 1024L)} KB"
+        else -> "$bytes B"
     }
 }

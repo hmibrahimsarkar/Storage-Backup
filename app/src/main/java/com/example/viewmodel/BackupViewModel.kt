@@ -59,9 +59,10 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
     val fileRepository = FileRepository(application)
     val backupRepository = BackupRepository.getInstance(application)
     val cloudAccountRepository = com.example.cloud.CloudAccountRepository.getInstance(application)
+    val cloudUploadManager = com.example.cloud.CloudUploadManager.getInstance(application)
     val settingsDataStore = SettingsDataStore(application)
 
-    // 0. Cloud Accounts
+    // 0. Cloud Accounts & Live Upload Queue State
     val cloudAccounts: StateFlow<List<com.example.data.entity.CloudAccount>> = cloudAccountRepository.accountsFlow
         .stateIn(
             scope = viewModelScope,
@@ -69,6 +70,31 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
             initialValue = emptyList()
         )
     val cloudAccountStatuses = cloudAccountRepository.accountStatuses
+    val uploadLiveProgress = cloudUploadManager.liveProgress
+
+    data class CloudSyncStats(
+        val totalUploadedBytes: Long = 0L,
+        val verifiedUploadCount: Int = 0,
+        val lastSyncTimestamp: Long? = null,
+        val activeQueuedCount: Int = 0
+    )
+
+    val cloudSyncStats: StateFlow<CloudSyncStats> = combine(
+        database.uploadTaskDao().observeTotalVerifiedBytes(),
+        database.uploadTaskDao().observeVerifiedCount(),
+        database.uploadTaskDao().observeLastCloudSyncTimestamp(),
+        database.uploadTaskDao().observeAllTasks()
+    ) { bytes, verifiedCount, lastSync, allTasks ->
+        val activeCount = allTasks.count {
+            com.example.data.entity.UploadTask.isActiveOrPending(it.state)
+        }
+        CloudSyncStats(
+            totalUploadedBytes = bytes,
+            verifiedUploadCount = verifiedCount,
+            lastSyncTimestamp = lastSync,
+            activeQueuedCount = activeCount
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CloudSyncStats())
 
     fun getAvailableCloudProviders(): List<com.example.cloud.CloudProviderDescriptor> =
         cloudAccountRepository.getAvailableProviders()
@@ -113,6 +139,23 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
             when (val res = cloudAccountRepository.renameAccount(accountId, newNickname)) {
                 is com.example.cloud.CloudResult.Success -> onResult?.invoke(true, "Renamed account")
                 is com.example.cloud.CloudResult.Failure -> onResult?.invoke(false, res.error.message)
+            }
+        }
+    }
+
+    suspend fun loadCloudAccountCredentials(accountId: Long): Map<String, String> =
+        cloudAccountRepository.loadAccountConfigForEdit(accountId)
+
+    fun updateCloudAccountConfig(
+        account: com.example.data.entity.CloudAccount,
+        remoteBasePath: String,
+        credentialUpdates: Map<String, String?>,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            when (val res = cloudAccountRepository.updateAccountConfig(account, remoteBasePath, credentialUpdates)) {
+                is com.example.cloud.CloudResult.Success -> onResult(true, "Updated '${res.value.nickname}' and re-tested connection.")
+                is com.example.cloud.CloudResult.Failure -> onResult(false, res.error.message)
             }
         }
     }
@@ -374,32 +417,205 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
         confirmBackupPassword.value = ""
     }
 
-    // 4. Restore Backups list (from Room database)
-    val restoreBackups: StateFlow<List<BackupItem>> = backupRepository.getAllRecords()
-        .map { records ->
-            val dateFormat = SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.getDefault())
-            records.map { r ->
-                BackupItem(
-                    id = r.id.toInt(),
-                    name = r.name,
-                    dateTime = dateFormat.format(Date(r.timestamp)),
-                    size = formatBytes(r.sizeBytes),
-                    fileCount = r.fileCount,
-                    isCloud = r.destinationType == "Cloud",
-                    isCompleted = r.status == "Completed",
-                    dateGroup = computeDateGroup(r.timestamp),
-                    destinationUri = r.destinationUri,
-                    isEncrypted = r.isEncrypted,
-                    errorMessage = r.errorMessage
+    // 4. Restore & History Backups list (from Room database + per-destination cloud upload states)
+    val restoreBackups: StateFlow<List<BackupItem>> = combine(
+        backupRepository.getAllRecords(),
+        database.backupDao().observeAllDestinations(),
+        database.uploadTaskDao().observeAllTasks(),
+        cloudAccounts,
+        uploadLiveProgress
+    ) { records, allDestinations, allTasks, accounts, liveProgress ->
+        val dateFormat = SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.getDefault())
+        val accountMap = accounts.associateBy { it.id }
+        val destByRecord = allDestinations.groupBy { it.backupRecordId }
+        val tasksByRecord = allTasks.groupBy { it.backupRecordId }
+
+        records.map { r ->
+            val recordDests = destByRecord[r.id].orEmpty()
+            val recordTasks = tasksByRecord[r.id].orEmpty()
+            val chips = mutableListOf<com.example.model.DestinationChipStatus>()
+
+            val localDest = recordDests.firstOrNull {
+                it.destinationType == com.example.data.entity.BackupDestination.TYPE_LOCAL
+            }
+            val localState = when {
+                localDest != null && com.example.data.entity.BackupDestination.isSyncedState(localDest.state) ->
+                    com.example.model.DestinationSyncState.VERIFIED
+                r.status == "Completed" -> com.example.model.DestinationSyncState.VERIFIED
+                else -> com.example.model.DestinationSyncState.FAILED
+            }
+            chips.add(
+                com.example.model.DestinationChipStatus(
+                    key = "local_${r.id}",
+                    label = "Local",
+                    isCloud = false,
+                    cloudAccountId = null,
+                    state = localState,
+                    progressPercent = if (localState == com.example.model.DestinationSyncState.VERIFIED) 100 else 0,
+                    errorMessage = localDest?.lastError ?: r.errorMessage
+                )
+            )
+
+            val cloudDestByAccount = recordDests
+                .filter { it.destinationType == com.example.data.entity.BackupDestination.TYPE_CLOUD && it.cloudAccountId != null }
+                .associateBy { it.cloudAccountId!! }
+            val tasksByAccount = recordTasks.groupBy { it.cloudAccountId }
+            val allCloudAccountIds = (cloudDestByAccount.keys + tasksByAccount.keys).distinct()
+
+            for (accId in allCloudAccountIds) {
+                val accTasks = tasksByAccount[accId].orEmpty()
+                val accDest = cloudDestByAccount[accId]
+                val label = accountMap[accId]?.nickname ?: "Cloud #$accId"
+
+                val chipState: com.example.model.DestinationSyncState
+                var pct = 0
+                var errMsg: String? = accDest?.lastError
+                var maxRetries = 0
+                var nextRetryAt = 0L
+
+                if (accTasks.isNotEmpty()) {
+                    maxRetries = accTasks.maxOf { it.retryCount }
+                    nextRetryAt = accTasks.maxOf { it.nextRetryAt }
+                    errMsg = accTasks.firstNotNullOfOrNull { it.lastError } ?: errMsg
+
+                    val totalBytes = accTasks.sumOf { it.totalBytes.coerceAtLeast(0L) }
+                    val uploadedBytes = accTasks.sumOf { t ->
+                        if (liveProgress.isUploading && liveProgress.currentTaskId == t.id) {
+                            liveProgress.uploadedBytes
+                        } else {
+                            t.uploadedBytes
+                        }
+                    }
+                    pct = if (totalBytes > 0L) ((uploadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+
+                    chipState = when {
+                        accTasks.all { it.state == com.example.data.entity.UploadTask.STATE_VERIFIED } -> {
+                            pct = 100
+                            com.example.model.DestinationSyncState.VERIFIED
+                        }
+                        accTasks.any { it.state == com.example.data.entity.UploadTask.STATE_VERIFYING } ->
+                            com.example.model.DestinationSyncState.VERIFYING
+                        accTasks.any { it.state == com.example.data.entity.UploadTask.STATE_UPLOADING } ->
+                            com.example.model.DestinationSyncState.UPLOADING
+                        accTasks.any { it.state == com.example.data.entity.UploadTask.STATE_FAILED_FATAL } ->
+                            com.example.model.DestinationSyncState.FAILED
+                        accTasks.any { it.state == com.example.data.entity.UploadTask.STATE_FAILED_RETRYABLE } ->
+                            com.example.model.DestinationSyncState.FAILED
+                        accTasks.any { it.state == com.example.data.entity.UploadTask.STATE_QUEUED } ->
+                            com.example.model.DestinationSyncState.QUEUED
+                        accTasks.all { it.state == com.example.data.entity.UploadTask.STATE_CANCELLED } ->
+                            com.example.model.DestinationSyncState.CANCELLED
+                        else -> com.example.model.DestinationSyncState.QUEUED
+                    }
+                } else {
+                    chipState = when (accDest?.state) {
+                        com.example.data.entity.BackupDestination.STATE_VERIFIED,
+                        com.example.data.entity.BackupDestination.STATE_COMPLETED -> {
+                            pct = 100
+                            com.example.model.DestinationSyncState.VERIFIED
+                        }
+                        com.example.data.entity.BackupDestination.STATE_IN_PROGRESS ->
+                            com.example.model.DestinationSyncState.UPLOADING
+                        com.example.data.entity.BackupDestination.STATE_FAILED ->
+                            com.example.model.DestinationSyncState.FAILED
+                        com.example.data.entity.BackupDestination.STATE_CANCELLED ->
+                            com.example.model.DestinationSyncState.CANCELLED
+                        else -> com.example.model.DestinationSyncState.QUEUED
+                    }
+                }
+
+                chips.add(
+                    com.example.model.DestinationChipStatus(
+                        key = "cloud_${r.id}_$accId",
+                        label = label,
+                        isCloud = true,
+                        cloudAccountId = accId,
+                        state = chipState,
+                        progressPercent = pct,
+                        errorMessage = errMsg,
+                        retryCount = maxRetries,
+                        nextRetryAt = nextRetryAt
+                    )
                 )
             }
+
+            val cloudChips = chips.filter { it.isCloud }
+            val fullySynced = r.status == "Completed" &&
+                cloudChips.isNotEmpty() &&
+                chips.all { it.state == com.example.model.DestinationSyncState.VERIFIED }
+            val activeUpload = recordTasks.any {
+                com.example.data.entity.UploadTask.isActiveOrPending(it.state)
+            }
+
+            BackupItem(
+                id = r.id.toInt(),
+                name = r.name,
+                dateTime = dateFormat.format(Date(r.timestamp)),
+                size = formatBytes(r.sizeBytes),
+                fileCount = r.fileCount,
+                isCloud = r.destinationType == "Cloud" || cloudChips.isNotEmpty(),
+                isCompleted = r.status == "Completed",
+                dateGroup = computeDateGroup(r.timestamp),
+                destinationUri = r.destinationUri,
+                isEncrypted = r.isEncrypted,
+                errorMessage = r.errorMessage,
+                destinationStatuses = chips,
+                isFullySynced = fullySynced,
+                hasActiveUpload = activeUpload
+            )
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val historyBackups: StateFlow<List<BackupItem>> = restoreBackups
 
+    fun uploadBackupNow(recordId: Int, onResult: ((Boolean, String) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val record = database.backupDao().getBackupRecordById(recordId.toLong())
+            if (record == null) {
+                onResult?.invoke(false, "Backup record not found.")
+                return@launch
+            }
+            val enabledAccounts = cloudAccountRepository.accountsFlow.valueOrEmpty()
+            val settings = userSettings.value
+            val targets = settings.resolveTargetCloudAccounts(enabledAccounts)
+            if (targets.isEmpty()) {
+                onResult?.invoke(false, "No enabled cloud destination account selected. Add or enable one in Settings.")
+                return@launch
+            }
+            val taskIds = cloudUploadManager.enqueueBackupForUpload(record)
+            if (taskIds.isEmpty()) {
+                onResult?.invoke(false, "Backup archive file could not be found on device.")
+            } else {
+                onResult?.invoke(true, "Queued upload to ${targets.size} cloud destination(s).")
+            }
+        }
+    }
+
+    private suspend fun kotlinx.coroutines.flow.Flow<List<com.example.data.entity.CloudAccount>>.valueOrEmpty(): List<com.example.data.entity.CloudAccount> {
+        return database.cloudAccountDao().getAllAccountsOnce()
+    }
+
+    fun retryBackupUploads(recordId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            cloudUploadManager.retryBackupUploads(recordId.toLong(), scheduleWorker = true)
+        }
+    }
+
+    fun cancelBackupUpload(recordId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            cloudUploadManager.cancelUploadForBackup(recordId.toLong())
+        }
+    }
+
+    fun reschedulePendingUploads() {
+        viewModelScope.launch(Dispatchers.IO) {
+            cloudUploadManager.reschedulePendingUploadsIfNeeded()
+        }
+    }
+
     fun deleteBackup(id: Int) {
         viewModelScope.launch(Dispatchers.IO) {
+            cloudUploadManager.cancelUploadForBackup(id.toLong())
             backupRepository.deleteRecord(id.toLong())
         }
     }

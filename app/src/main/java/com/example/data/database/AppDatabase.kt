@@ -8,11 +8,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.dao.BackupDao
 import com.example.data.dao.CloudAccountDao
+import com.example.data.dao.UploadTaskDao
 import com.example.data.entity.BackedUpFileHash
 import com.example.data.entity.BackupDestination
 import com.example.data.entity.BackupRecord
 import com.example.data.entity.CloudAccount
 import com.example.data.entity.SmartBackupEntry
+import com.example.data.entity.UploadTask
 
 @Database(
     entities = [
@@ -20,15 +22,17 @@ import com.example.data.entity.SmartBackupEntry
         BackedUpFileHash::class,
         SmartBackupEntry::class,
         CloudAccount::class,
-        BackupDestination::class
+        BackupDestination::class,
+        UploadTask::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
 
     abstract fun backupDao(): BackupDao
     abstract fun cloudAccountDao(): CloudAccountDao
+    abstract fun uploadTaskDao(): UploadTaskDao
 
     companion object {
         @Volatile
@@ -92,6 +96,35 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `backup_records` ADD COLUMN `artifactUris` TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `upload_tasks` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `backupRecordId` INTEGER NOT NULL,
+                        `cloudAccountId` INTEGER NOT NULL,
+                        `localFileUri` TEXT NOT NULL,
+                        `remotePath` TEXT NOT NULL,
+                        `totalBytes` INTEGER NOT NULL,
+                        `uploadedBytes` INTEGER NOT NULL,
+                        `resumeToken` TEXT,
+                        `state` TEXT NOT NULL,
+                        `retryCount` INTEGER NOT NULL,
+                        `nextRetryAt` INTEGER NOT NULL,
+                        `lastError` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `localSha256` TEXT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_upload_tasks_backupRecordId` ON `upload_tasks` (`backupRecordId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_upload_tasks_cloudAccountId` ON `upload_tasks` (`cloudAccountId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_upload_tasks_state` ON `upload_tasks` (`state`)")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -99,7 +132,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "storage_backup_database"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                 INSTANCE = instance
                 instance

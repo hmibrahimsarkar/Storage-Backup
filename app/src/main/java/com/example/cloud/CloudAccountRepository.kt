@@ -181,6 +181,28 @@ class CloudAccountRepository(
             CloudResult.Success(Unit)
         }
 
+    suspend fun loadAccountConfigForEdit(accountId: Long): Map<String, String> = withContext(Dispatchers.IO) {
+        try {
+            credentialStore.getCredentials(accountId)
+        } catch (_: Throwable) {
+            emptyMap()
+        }
+    }
+
+    suspend fun updateAccountConfig(
+        account: CloudAccount,
+        remoteBasePath: String,
+        credentialUpdates: Map<String, String?>
+    ): CloudResult<CloudAccount> = withContext(Dispatchers.IO) {
+        val normalizedBase = remoteBasePath.trim().ifBlank { "StorageBackupFiles/" }
+        val formattedBase = if (normalizedBase.endsWith("/")) normalizedBase else "$normalizedBase/"
+        val updatedAccount = account.copy(remoteBasePath = formattedBase)
+        cloudAccountDao.insertAccount(updatedAccount)
+        credentialStore.updateCredentialKeys(account.id, credentialUpdates)
+        testConnection(updatedAccount)
+        CloudResult.Success(updatedAccount)
+    }
+
     suspend fun setDefaultAccount(accountId: Long) = withContext(Dispatchers.IO) {
         cloudAccountDao.setDefaultAccount(accountId)
     }

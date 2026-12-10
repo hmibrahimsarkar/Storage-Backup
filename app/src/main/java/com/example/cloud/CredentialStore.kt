@@ -13,6 +13,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
@@ -72,6 +74,8 @@ class CredentialStore(
     private val dataStore: DataStore<Preferences> = context.applicationContext.cloudCredentialsDataStore
 ) {
 
+    private val writeMutex = Mutex()
+
     companion object {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val TAG_LENGTH_BITS = 128
@@ -89,61 +93,89 @@ class CredentialStore(
     private fun accountKey(accountId: Long): Preferences.Key<String> =
         stringPreferencesKey("cloud_account_secret_$accountId")
 
+    private suspend fun readUnlocked(accountId: Long): Map<String, String> {
+        val prefs = dataStore.data
+            .catch { ex ->
+                if (ex is IOException) emit(emptyPreferences()) else throw ex
+            }
+            .first()
+        val encodedBlob = prefs[accountKey(accountId)] ?: return emptyMap()
+
+        val combined = Base64.decode(encodedBlob, Base64.NO_WRAP)
+        if (combined.size < 2) return emptyMap()
+
+        val ivLen = combined[0].toInt() and 0xFF
+        if (ivLen <= 0 || combined.size <= 1 + ivLen) return emptyMap()
+
+        val iv = combined.copyOfRange(1, 1 + ivLen)
+        val cipherBytes = combined.copyOfRange(1 + ivLen, combined.size)
+
+        val secretKey = masterKeyProvider.getOrCreateSecretKey()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TAG_LENGTH_BITS, iv))
+
+        val plainBytes = cipher.doFinal(cipherBytes)
+        val json = JSONObject(String(plainBytes, Charsets.UTF_8))
+        val result = mutableMapOf<String, String>()
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            result[key] = json.optString(key, "")
+        }
+        return result
+    }
+
+    private suspend fun writeUnlocked(accountId: Long, secrets: Map<String, String>) {
+        val json = JSONObject()
+        secrets.forEach { (k, v) -> json.put(k, v) }
+        val plainBytes = json.toString().toByteArray(Charsets.UTF_8)
+
+        val secretKey = masterKeyProvider.getOrCreateSecretKey()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+
+        val iv = cipher.iv
+        val cipherBytes = cipher.doFinal(plainBytes)
+
+        val combined = ByteArray(1 + iv.size + cipherBytes.size)
+        combined[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, combined, 1, iv.size)
+        System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
+
+        val encodedBlob = Base64.encodeToString(combined, Base64.NO_WRAP)
+        dataStore.edit { prefs ->
+            prefs[accountKey(accountId)] = encodedBlob
+        }
+    }
+
     suspend fun saveCredentials(accountId: Long, secrets: Map<String, String>) =
         withContext(Dispatchers.IO) {
-            val json = JSONObject()
-            secrets.forEach { (k, v) -> json.put(k, v) }
-            val plainBytes = json.toString().toByteArray(Charsets.UTF_8)
+            writeMutex.withLock {
+                writeUnlocked(accountId, secrets)
+            }
+        }
 
-            val secretKey = masterKeyProvider.getOrCreateSecretKey()
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-
-            val iv = cipher.iv
-            val cipherBytes = cipher.doFinal(plainBytes)
-
-            val combined = ByteArray(1 + iv.size + cipherBytes.size)
-            combined[0] = iv.size.toByte()
-            System.arraycopy(iv, 0, combined, 1, iv.size)
-            System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
-
-            val encodedBlob = Base64.encodeToString(combined, Base64.NO_WRAP)
-            dataStore.edit { prefs ->
-                prefs[accountKey(accountId)] = encodedBlob
+    suspend fun updateCredentialKeys(accountId: Long, updates: Map<String, String?>) =
+        withContext(Dispatchers.IO) {
+            if (accountId <= 0L) return@withContext
+            writeMutex.withLock {
+                val current = readUnlocked(accountId).toMutableMap()
+                updates.forEach { (k, v) ->
+                    if (v == null) {
+                        current.remove(k)
+                    } else {
+                        current[k] = v
+                    }
+                }
+                writeUnlocked(accountId, current)
             }
         }
 
     suspend fun getCredentials(accountId: Long): Map<String, String> =
         withContext(Dispatchers.IO) {
-            val prefs = dataStore.data
-                .catch { ex ->
-                    if (ex is IOException) emit(emptyPreferences()) else throw ex
-                }
-                .first()
-            val encodedBlob = prefs[accountKey(accountId)] ?: return@withContext emptyMap()
-
-            val combined = Base64.decode(encodedBlob, Base64.NO_WRAP)
-            if (combined.size < 2) return@withContext emptyMap()
-
-            val ivLen = combined[0].toInt() and 0xFF
-            if (ivLen <= 0 || combined.size <= 1 + ivLen) return@withContext emptyMap()
-
-            val iv = combined.copyOfRange(1, 1 + ivLen)
-            val cipherBytes = combined.copyOfRange(1 + ivLen, combined.size)
-
-            val secretKey = masterKeyProvider.getOrCreateSecretKey()
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TAG_LENGTH_BITS, iv))
-
-            val plainBytes = cipher.doFinal(cipherBytes)
-            val json = JSONObject(String(plainBytes, Charsets.UTF_8))
-            val result = mutableMapOf<String, String>()
-            val keys = json.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                result[key] = json.optString(key, "")
+            writeMutex.withLock {
+                readUnlocked(accountId)
             }
-            result
         }
 
     suspend fun hasCredentials(accountId: Long): Boolean = withContext(Dispatchers.IO) {
@@ -156,8 +188,10 @@ class CredentialStore(
     }
 
     suspend fun deleteCredentials(accountId: Long) = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            prefs.remove(accountKey(accountId))
+        writeMutex.withLock {
+            dataStore.edit { prefs ->
+                prefs.remove(accountKey(accountId))
+            }
         }
     }
 }

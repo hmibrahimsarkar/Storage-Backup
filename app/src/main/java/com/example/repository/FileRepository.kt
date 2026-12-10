@@ -1,6 +1,5 @@
 package com.example.repository
 
-import android.app.RecoverableSecurityException
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
@@ -900,8 +899,6 @@ class FileRepository(private val context: Context) {
                 }
             }
             Result.success(true)
-        } catch (recoverable: RecoverableSecurityException) {
-            Result.failure(recoverable)
         } catch (e: Exception) {
             Result.failure(e)
         }

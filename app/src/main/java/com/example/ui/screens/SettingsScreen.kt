@@ -22,11 +22,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Security
@@ -39,7 +44,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -99,7 +108,7 @@ data class SettingGroupItem(
     val iconBg: Color
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     navController: NavController,
@@ -115,6 +124,7 @@ fun SettingsScreen(
 
     var showGeneralDialog by remember { mutableStateOf(false) }
     var showBackupSettingsDialog by remember { mutableStateOf(false) }
+    var showCloudUploadDialog by remember { mutableStateOf(false) }
     var showStorageDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showSecurityDialog by remember { mutableStateOf(false) }
@@ -150,6 +160,23 @@ fun SettingsScreen(
         Toast.makeText(context, "Permissions updated successfully", Toast.LENGTH_SHORT).show()
     }
 
+    val resolvedCloudTargets = userSettings.resolveTargetCloudAccounts(cloudAccounts)
+    val speedCapSummary = when {
+        userSettings.uploadSpeedLimitKbps <= 0 -> "Unlimited"
+        userSettings.uploadSpeedLimitKbps >= 1024 -> "${userSettings.uploadSpeedLimitKbps / 1024} MB/s"
+        else -> "${userSettings.uploadSpeedLimitKbps} KB/s"
+    }
+    val cloudUploadSubtitle = buildString {
+        append(if (userSettings.isAutoUploadEnabled) "Auto: On" else "Auto: Off")
+        append(" • ")
+        append(if (resolvedCloudTargets.isEmpty()) "No destinations" else "${resolvedCloudTargets.size} destination(s)")
+        append(" • ")
+        append(if (userSettings.uploadWifiOnly) "Wi-Fi only" else "Wi-Fi + Mobile")
+        if (userSettings.uploadSpeedLimitKbps > 0) {
+            append(" • $speedCapSummary")
+        }
+    }
+
     val settingsList = listOf(
         SettingGroupItem(
             1,
@@ -166,6 +193,14 @@ fun SettingsScreen(
             Icons.Filled.CloudSync,
             SecondaryBlue,
             Color(0xFF1E2856)
+        ),
+        SettingGroupItem(
+            7,
+            "Cloud Upload & Network",
+            cloudUploadSubtitle,
+            Icons.Filled.CloudUpload,
+            Color(0xFF6C5CE7),
+            Color(0xFF252052)
         ),
         SettingGroupItem(
             3,
@@ -409,6 +444,7 @@ fun SettingsScreen(
                                 when (setting.id) {
                                     1 -> showGeneralDialog = true
                                     2 -> showBackupSettingsDialog = true
+                                    7 -> showCloudUploadDialog = true
                                     3 -> {
                                         scope.launch {
                                             viewModel.settingsDataStore.setNotificationsEnabled(!userSettings.isNotificationsEnabled)
@@ -655,11 +691,322 @@ fun SettingsScreen(
                                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextTertiary)
                             }
                         }
+
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    showBackupSettingsDialog = false
+                                    showCloudUploadDialog = true
+                                }
+                                .testTag("settings_open_cloud_upload_rules"),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.CloudUpload, contentDescription = null, tint = SecondaryBlue)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-Upload & Multi-Cloud", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = cloudUploadSubtitle,
+                                        color = TextSecondary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1
+                                    )
+                                }
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextTertiary)
+                            }
+                        }
                     }
                 },
                 confirmButton = {
                     TextButton(onClick = { showBackupSettingsDialog = false }) {
                         Text("Close", color = PrimaryPurple, fontWeight = FontWeight.Bold)
+                    }
+                },
+                containerColor = SurfaceDark
+            )
+        }
+
+        // 1c. Cloud Upload, Multi-Cloud Destinations & Constraints Dialog
+        if (showCloudUploadDialog) {
+            val resolvedIds = remember(userSettings, cloudAccounts) {
+                userSettings.resolveTargetCloudAccounts(cloudAccounts).map { it.id }.toSet()
+            }
+            val speedOptions = listOf(
+                0 to "Unlimited",
+                512 to "512 KB/s",
+                1024 to "1 MB/s",
+                5120 to "5 MB/s"
+            )
+            AlertDialog(
+                onDismissRequest = { showCloudUploadDialog = false },
+                title = {
+                    Text(
+                        "Cloud Upload & Network",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto upload after backup", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Automatically upload finished backups to selected cloud destinations",
+                                    color = TextSecondary,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            Switch(
+                                checked = userSettings.isAutoUploadEnabled,
+                                onCheckedChange = { enabled ->
+                                    scope.launch {
+                                        viewModel.settingsDataStore.setAutoUploadEnabled(enabled)
+                                    }
+                                },
+                                modifier = Modifier.testTag("switch_auto_upload_after_backup"),
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PrimaryPurple)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "Default Cloud Destinations (Multi-Cloud)",
+                            color = PrimaryPurple,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            "Select one or more accounts for redundant uploads after backup.",
+                            color = TextSecondary,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+
+                        if (cloudAccounts.isEmpty()) {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        "No cloud accounts linked yet.",
+                                        color = TextSecondary,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            showCloudUploadDialog = false
+                                            navController.navigate(com.example.model.Screen.CloudAccounts.route)
+                                        },
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text("Add Cloud Account", color = PrimaryPurple)
+                                    }
+                                }
+                            }
+                        } else {
+                            cloudAccounts.forEach { account ->
+                                val isChecked = account.id in resolvedIds
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(SurfaceVariantDark)
+                                        .clickable(enabled = account.enabled) {
+                                            scope.launch {
+                                                viewModel.settingsDataStore.toggleCloudDestination(
+                                                    accountId = account.id,
+                                                    currentResolvedIds = resolvedIds
+                                                )
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .testTag("destination_checkbox_${account.id}"),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked && account.enabled,
+                                        enabled = account.enabled,
+                                        onCheckedChange = {
+                                            scope.launch {
+                                                viewModel.settingsDataStore.toggleCloudDestination(
+                                                    accountId = account.id,
+                                                    currentResolvedIds = resolvedIds
+                                                )
+                                            }
+                                        },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = PrimaryPurple,
+                                            uncheckedColor = TextSecondary
+                                        )
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = account.nickname,
+                                            color = if (account.enabled) TextPrimary else TextTertiary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        Text(
+                                            text = if (account.enabled) account.providerId else "${account.providerId} • Disabled",
+                                            color = TextSecondary,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "Network & Power Constraints",
+                            color = PrimaryPurple,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Wi-Fi only", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("Wait for an unmetered Wi-Fi network", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(
+                                checked = userSettings.uploadWifiOnly,
+                                onCheckedChange = { wifiOnly ->
+                                    scope.launch {
+                                        viewModel.settingsDataStore.setUploadWifiOnly(wifiOnly)
+                                        viewModel.reschedulePendingUploads()
+                                    }
+                                },
+                                modifier = Modifier.testTag("switch_upload_wifi_only"),
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PrimaryPurple)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Allow mobile data", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("Upload over cellular data if Wi-Fi is unavailable", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(
+                                checked = userSettings.uploadAllowMobileData,
+                                onCheckedChange = { allowMobile ->
+                                    scope.launch {
+                                        viewModel.settingsDataStore.setUploadAllowMobileData(allowMobile)
+                                        viewModel.reschedulePendingUploads()
+                                    }
+                                },
+                                modifier = Modifier.testTag("switch_upload_allow_mobile"),
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PrimaryPurple)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Only while charging", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("Defer cloud uploads until plugged in", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(
+                                checked = userSettings.uploadOnlyWhileCharging,
+                                onCheckedChange = { chargingOnly ->
+                                    scope.launch {
+                                        viewModel.settingsDataStore.setUploadOnlyWhileCharging(chargingOnly)
+                                        viewModel.reschedulePendingUploads()
+                                    }
+                                },
+                                modifier = Modifier.testTag("switch_upload_charging_only"),
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PrimaryPurple)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Battery not low", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("Pause background uploads when battery is low", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(
+                                checked = userSettings.uploadBatteryNotLow,
+                                onCheckedChange = { batteryNotLow ->
+                                    scope.launch {
+                                        viewModel.settingsDataStore.setUploadBatteryNotLow(batteryNotLow)
+                                        viewModel.reschedulePendingUploads()
+                                    }
+                                },
+                                modifier = Modifier.testTag("switch_upload_battery_not_low"),
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PrimaryPurple)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "Upload Speed Limit",
+                            color = PrimaryPurple,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            speedOptions.forEach { (kbps, label) ->
+                                val selected = userSettings.uploadSpeedLimitKbps == kbps
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        scope.launch {
+                                            viewModel.settingsDataStore.setUploadSpeedLimitKbps(kbps)
+                                        }
+                                    },
+                                    label = { Text(label, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = PrimaryPurple.copy(alpha = 0.25f),
+                                        selectedLabelColor = TextPrimary,
+                                        containerColor = SurfaceVariantDark,
+                                        labelColor = TextSecondary
+                                    ),
+                                    modifier = Modifier.testTag("speed_limit_chip_$kbps")
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showCloudUploadDialog = false }) {
+                        Text("Done", color = PrimaryPurple, fontWeight = FontWeight.Bold)
                     }
                 },
                 containerColor = SurfaceDark

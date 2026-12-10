@@ -30,7 +30,10 @@ data class BackupDestination(
         const val STATE_PENDING = "PENDING"
         const val STATE_IN_PROGRESS = "IN_PROGRESS"
         const val STATE_COMPLETED = "COMPLETED"
+        const val STATE_VERIFIED = "VERIFIED"
         const val STATE_FAILED = "FAILED"
         const val STATE_CANCELLED = "CANCELLED"
+
+        fun isSyncedState(state: String): Boolean = state == STATE_COMPLETED || state == STATE_VERIFIED
     }
 }

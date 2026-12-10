@@ -94,6 +94,15 @@ fun BackupProgressScreen(
     val currentSpeed by viewModel.currentSpeed.collectAsState()
     val timeRemaining by viewModel.timeRemaining.collectAsState()
     val userSettings by viewModel.userSettings.collectAsState()
+    val uploadLive by viewModel.uploadLiveProgress.collectAsState()
+    val allBackups by viewModel.restoreBackups.collectAsState()
+
+    val lastRecordId = progressInfo.lastRecord?.id?.toInt()
+    val matchingBackupItem = lastRecordId?.let { id -> allBackups.find { it.id == id } }
+    val isUploadPhaseActive = isComplete && !progressInfo.isError && lastRecordId != null && (
+        (uploadLive.isUploading && uploadLive.currentBackupRecordId == lastRecordId.toLong()) ||
+            matchingBackupItem?.hasActiveUpload == true
+        )
 
     val totalFiles = progressInfo.totalFiles.coerceAtLeast(1)
     val currentFiles = progressInfo.completedFiles.coerceAtMost(totalFiles)
@@ -101,18 +110,59 @@ fun BackupProgressScreen(
     val processedBytes = progressInfo.processedBytes
 
     val isError = progressInfo.isError
-    val timeLeftText = if (isComplete) (if (isError) "Stopped" else "Finished") else timeRemaining
-    val speedText = if (isPaused) "Paused" else if (isComplete) (if (isError) "Stopped" else "Complete") else currentSpeed
-    val statusText = if (isPaused) "Paused" else if (isComplete) (if (isError) "Stopped" else "Finished") else "Backing up"
+    val queuedAvgProgress = matchingBackupItem?.destinationStatuses
+        ?.filter { it.isCloud }
+        ?.takeIf { it.isNotEmpty() }
+        ?.map { it.progressPercent.toFloat() }
+        ?.average()
+        ?.toFloat()
+        ?: 0f
+    val displayProgress = if (isUploadPhaseActive && uploadLive.isUploading) {
+        (uploadLive.progressPercent * 100f).coerceIn(0f, 100f)
+    } else if (isUploadPhaseActive) {
+        queuedAvgProgress.coerceIn(0f, 100f)
+    } else {
+        progress
+    }
+    val timeLeftText = when {
+        isUploadPhaseActive && uploadLive.isUploading -> uploadLive.timeRemaining
+        isUploadPhaseActive -> "--"
+        isComplete -> if (isError) "Stopped" else "Finished"
+        else -> timeRemaining
+    }
+    val speedText = when {
+        isUploadPhaseActive && uploadLive.isUploading -> uploadLive.speedText
+        isUploadPhaseActive -> "Queued"
+        isPaused -> "Paused"
+        isComplete -> if (isError) "Stopped" else "Complete"
+        else -> currentSpeed
+    }
+    val statusText = when {
+        isUploadPhaseActive && uploadLive.isUploading -> "Uploading"
+        isUploadPhaseActive -> "Queued"
+        isPaused -> "Paused"
+        isComplete -> if (isError) "Stopped" else "Finished"
+        else -> "Backing up"
+    }
+    val activeFileText = when {
+        isUploadPhaseActive && uploadLive.isUploading -> uploadLive.currentFileName.ifBlank { "Uploading..." }
+        isUploadPhaseActive -> "Waiting for upload constraints..."
+        else -> currentFileName
+    }
+    val phaseAccountName = uploadLive.currentAccountNickname.ifBlank {
+        matchingBackupItem?.destinationStatuses?.firstOrNull { it.isCloud }?.label ?: "Cloud"
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Text(
-                        text = if (isComplete) {
-                            if (isError) "Backup Stopped" else "Backup Complete"
-                        } else "Backing Up...",
+                        text = when {
+                            isUploadPhaseActive -> "Uploading to $phaseAccountName..."
+                            isComplete -> if (isError) "Backup Stopped" else "Backup Complete"
+                            else -> "Backing Up..."
+                        },
                         style = MaterialTheme.typography.titleLarge.copy(
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
@@ -122,7 +172,7 @@ fun BackupProgressScreen(
                 navigationIcon = {
                     IconButton(
                         onClick = {
-                            if (isComplete) {
+                            if (isComplete && !isUploadPhaseActive) {
                                 viewModel.resetBackupProgress()
                             }
                             navController.popBackStack()
@@ -156,7 +206,25 @@ fun BackupProgressScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Phase indicator badge
+                Text(
+                    text = if (isUploadPhaseActive) {
+                        "Phase 2 • Uploading to $phaseAccountName"
+                    } else if (!isComplete) {
+                        "Phase 1 • Backing up locally"
+                    } else if (matchingBackupItem?.isFullySynced == true) {
+                        "All Destinations Verified"
+                    } else {
+                        "Local Backup Finished"
+                    },
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isUploadPhaseActive) AccentCyan else PrimaryPurple
+                    ),
+                    modifier = Modifier.testTag("backup_phase_label")
+                )
 
                 // 1. Large circular progress indicator
                 Box(
@@ -175,7 +243,7 @@ fun BackupProgressScreen(
                                 colors = listOf(PrimaryPurple, SecondaryBlue, AccentCyan, PrimaryPurple)
                             ),
                             startAngle = -90f,
-                            sweepAngle = (progress / 100f) * 360f,
+                            sweepAngle = (displayProgress / 100f) * 360f,
                             useCenter = false,
                             style = Stroke(width = 18.dp.toPx(), cap = StrokeCap.Round)
                         )
@@ -186,7 +254,7 @@ fun BackupProgressScreen(
                         verticalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = "${progress.toInt()}%",
+                            text = "${displayProgress.toInt()}%",
                             style = MaterialTheme.typography.displaySmall.copy(
                                 fontWeight = FontWeight.ExtraBold,
                                 color = TextPrimary,
@@ -194,10 +262,21 @@ fun BackupProgressScreen(
                             )
                         )
                         Text(
-                            text = if (isPaused) "PAUSED" else if (isComplete) (if (isError) "STOPPED" else "COMPLETED") else "PROCESSING",
+                            text = when {
+                                isUploadPhaseActive && uploadLive.isUploading -> "UPLOADING"
+                                isUploadPhaseActive -> "QUEUED"
+                                isPaused -> "PAUSED"
+                                isComplete -> if (isError) "STOPPED" else "COMPLETED"
+                                else -> "BACKING UP"
+                            },
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
-                                color = if (isPaused) Color(0xFFE17055) else if (isComplete) (if (isError) ErrorRed else SuccessGreen) else AccentCyan,
+                                color = when {
+                                    isUploadPhaseActive -> AccentCyan
+                                    isPaused -> Color(0xFFE17055)
+                                    isComplete -> if (isError) ErrorRed else SuccessGreen
+                                    else -> AccentCyan
+                                },
                                 letterSpacing = 2.sp
                             )
                         )
@@ -209,19 +288,35 @@ fun BackupProgressScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = "$currentFiles / $totalFiles Files",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            color = TextPrimary
+                    if (isUploadPhaseActive) {
+                        Text(
+                            text = "Uploading to $phaseAccountName",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
                         )
-                    )
-                    Text(
-                        text = "${formatBytes(processedBytes)} / ${formatBytes(totalBytes)} transferred",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = TextSecondary
+                        Text(
+                            text = "${formatBytes(uploadLive.uploadedBytes)} / ${formatBytes(uploadLive.totalBytes.coerceAtLeast(processedBytes))} uploaded",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = TextSecondary
+                            )
                         )
-                    )
+                    } else {
+                        Text(
+                            text = "$currentFiles / $totalFiles Files",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                        )
+                        Text(
+                            text = "${formatBytes(processedBytes)} / ${formatBytes(totalBytes)} transferred",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = TextSecondary
+                            )
+                        )
+                    }
                 }
 
                 // 3. Row of 3 stat cards: Speed, Time Left, Status
@@ -283,11 +378,11 @@ fun BackupProgressScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Current File",
+                                    text = if (isUploadPhaseActive) "Cloud Upload Artifact" else "Current File",
                                     style = MaterialTheme.typography.labelSmall.copy(color = TextSecondary)
                                 )
                                 Text(
-                                    text = currentFileName,
+                                    text = activeFileText,
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         fontWeight = FontWeight.SemiBold,
                                         color = TextPrimary
@@ -299,18 +394,36 @@ fun BackupProgressScreen(
                         }
 
                         LinearProgressIndicator(
-                            progress = { ((progress % 20f) / 20f).coerceIn(0f, 1f) },
+                            progress = {
+                                if (isUploadPhaseActive) {
+                                    (displayProgress / 100f).coerceIn(0f, 1f)
+                                } else {
+                                    ((progress % 20f) / 20f).coerceIn(0f, 1f)
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(3.dp)),
-                            color = PrimaryPurple,
+                            color = if (isUploadPhaseActive) AccentCyan else PrimaryPurple,
                             trackColor = Color(0xFF261F44)
                         )
                     }
                 }
 
-                // 5. Action Buttons (Pause/Resume + Cancel)
+                // Per-destination live chips once local record exists
+                matchingBackupItem?.let { item ->
+                    if (item.destinationStatuses.isNotEmpty()) {
+                        com.example.ui.components.DestinationStatusChipsRow(
+                            chips = item.destinationStatuses,
+                            onFailedChipClick = {
+                                viewModel.retryBackupUploads(item.id)
+                            }
+                        )
+                    }
+                }
+
+                // 5. Action Buttons
                 if (!isComplete) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -367,11 +480,35 @@ fun BackupProgressScreen(
                             )
                         }
                     }
+                } else if (isUploadPhaseActive && lastRecordId != null) {
+                    OutlinedButton(
+                        onClick = { viewModel.cancelBackupUpload(lastRecordId) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cancel_cloud_upload_button"),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.5.dp, ErrorRed)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = null,
+                            tint = ErrorRed,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Cancel Upload",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = ErrorRed
+                            )
+                        )
+                    }
                 }
 
                 // 6. Completion or Error/Cancelled Card
                 AnimatedVisibility(
-                    visible = isComplete,
+                    visible = isComplete && !isUploadPhaseActive,
                     enter = fadeIn() + scaleIn()
                 ) {
                     val accentColor = if (isError) ErrorRed else SuccessGreen
@@ -414,6 +551,7 @@ fun BackupProgressScreen(
                                         isError && progressInfo.errorMessage?.contains("cancel", ignoreCase = true) == true -> "Backup Cancelled"
                                         isError -> "Backup Failed"
                                         isUpToDateSmart -> "Already Up to Date!"
+                                        matchingBackupItem?.isFullySynced == true -> "Backup & Cloud Sync Complete!"
                                         else -> "Backup Complete!"
                                     },
                                     style = MaterialTheme.typography.titleLarge.copy(
@@ -429,13 +567,20 @@ fun BackupProgressScreen(
                                         val finalCount = record?.fileCount ?: progressInfo.completedFiles
                                         val finalSizeBytes = record?.sizeBytes ?: progressInfo.processedBytes
                                         val finalSizeText = formatBytes(finalSizeBytes)
-                                        val destinationText = if (record?.destinationType == "Cloud") {
-                                            "cloud storage"
+                                        val customName = userSettings.defaultBackupPathName
+                                        val destinationText = if (customName.isNotBlank() && !customName.contains("Not set")) {
+                                            customName
                                         } else {
-                                            val customName = userSettings.defaultBackupPathName
-                                            if (customName.isNotBlank() && !customName.contains("Not set")) customName else "local storage"
+                                            "local storage"
                                         }
-                                        "Successfully backed up $finalCount files ($finalSizeText) to $destinationText."
+                                        val cloudCount = matchingBackupItem?.destinationStatuses?.count {
+                                            it.isCloud && it.state == com.example.model.DestinationSyncState.VERIFIED
+                                        } ?: 0
+                                        if (cloudCount > 0) {
+                                            "Backed up $finalCount files ($finalSizeText) to $destinationText and verified on $cloudCount cloud destination(s)."
+                                        } else {
+                                            "Successfully backed up $finalCount files ($finalSizeText) to $destinationText."
+                                        }
                                     }
                                 }
 

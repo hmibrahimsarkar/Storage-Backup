@@ -22,6 +22,10 @@ object CloudProviderRegistry {
     }
 
     fun registerDefaultProviders() {
+        register(WebDavCloudProvider.descriptor())
+        register(S3CompatibleCloudProvider.descriptor())
+        register(SftpCloudProvider.descriptor())
+        register(FtpsCloudProvider.descriptor())
         register(FakeCloudProvider.descriptor())
     }
 

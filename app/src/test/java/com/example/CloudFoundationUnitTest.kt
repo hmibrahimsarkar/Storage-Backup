@@ -87,6 +87,8 @@ class CloudFoundationUnitTest {
             CloudProviderRegistry.createProvider(FakeCloudProvider.PROVIDER_ID, context, includeDebugOnly = false)
         )
 
+        val initialReleaseCount = releaseList.size
+
         // Register a production provider dynamically
         val prodDescriptor = CloudProviderDescriptor(
             id = "custom_s3_provider",
@@ -99,8 +101,8 @@ class CloudFoundationUnitTest {
         CloudProviderRegistry.register(prodDescriptor)
 
         val updatedReleaseList = CloudProviderRegistry.listProviders(includeDebugOnly = false)
-        assertEquals(1, updatedReleaseList.size)
-        assertEquals("custom_s3_provider", updatedReleaseList.first().id)
+        assertEquals(initialReleaseCount + 1, updatedReleaseList.size)
+        assertTrue(updatedReleaseList.any { it.id == "custom_s3_provider" })
         assertNotNull(CloudProviderRegistry.createProvider("custom_s3_provider", context, includeDebugOnly = false))
     }
 
@@ -366,9 +368,9 @@ class CloudFoundationUnitTest {
         rawHelper.writableDatabase.close()
         rawHelper.close()
 
-        // 2. Open with Room version 3 + MIGRATION_2_3 (Room validates schema identity hash on open)
+        // 2. Open with Room version 4 + migrations (Room validates schema identity hash on open)
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
 
