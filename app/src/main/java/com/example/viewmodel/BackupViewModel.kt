@@ -39,6 +39,15 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import com.example.model.ConflictResolution
+import com.example.service.BackupWorker
+import kotlinx.coroutines.flow.combine
+import java.io.File
 import java.text.DecimalFormat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -48,7 +57,7 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
 
     private val database = AppDatabase.getInstance(application)
     val fileRepository = FileRepository(application)
-    val backupRepository = BackupRepository(application, database.backupDao())
+    val backupRepository = BackupRepository.getInstance(application)
     val settingsDataStore = SettingsDataStore(application)
 
     // User persisted settings
@@ -76,6 +85,15 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setBackupType(type: String) {
         _selectedBackupType.value = type
+    }
+
+    // Selected Folder state for "Selected Folder" backup type
+    val selectedFolderUri = MutableStateFlow<String?>(null)
+    val selectedFolderName = MutableStateFlow("No folder selected")
+
+    fun setSelectedFolder(uri: String, name: String) {
+        selectedFolderUri.value = uri
+        selectedFolderName.value = name
     }
 
     // Backup categories data selection
@@ -117,11 +135,25 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Backup options switches
+    // Backup options switches - synced with SettingsDataStore
     private val _backupOptions = MutableStateFlow(BackupOptionsState())
     val backupOptions: StateFlow<BackupOptionsState> = _backupOptions.asStateFlow()
 
-    var backupPassword = MutableStateFlow("backup123")
+    // Passwords start empty, kept only in memory and cleared after job
+    val backupPassword = MutableStateFlow("")
+    val confirmBackupPassword = MutableStateFlow("")
+
+    val isPasswordValid: StateFlow<Boolean> = combine(
+        _backupOptions,
+        backupPassword,
+        confirmBackupPassword
+    ) { options, pwd, confirm ->
+        if (!options.encrypt && !options.passwordProtect) {
+            true
+        } else {
+            pwd.length >= 8 && pwd == confirm
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
     fun updateBackupOptions(
         compress: Boolean? = null,
@@ -130,17 +162,32 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
         skipDuplicates: Boolean? = null
     ) {
         _backupOptions.update { current ->
+            val newCompress = compress ?: current.compress
+            val newEncrypt = encrypt ?: passwordProtect ?: current.encrypt
+            val newSkipDuplicates = skipDuplicates ?: current.skipDuplicates
+
+            viewModelScope.launch {
+                if (compress != null) settingsDataStore.setCompressionEnabled(newCompress)
+                if (encrypt != null || passwordProtect != null) settingsDataStore.setEncryptionEnabled(newEncrypt)
+                if (skipDuplicates != null) settingsDataStore.setSkipDuplicatesEnabled(newSkipDuplicates)
+            }
+
             current.copy(
-                compress = compress ?: current.compress,
-                encrypt = encrypt ?: current.encrypt,
-                passwordProtect = passwordProtect ?: current.passwordProtect,
-                skipDuplicates = skipDuplicates ?: current.skipDuplicates
+                compress = newCompress,
+                encrypt = newEncrypt,
+                passwordProtect = newEncrypt,
+                skipDuplicates = newSkipDuplicates
             )
         }
     }
 
     // 3. Backup Progress State
     val backupProgressInfo = backupRepository.progressState
+    val restoreProgressInfo = backupRepository.restoreProgressState
+
+    fun resetBackupProgress() {
+        backupRepository.resetProgressState()
+    }
 
     val backupProgress: StateFlow<Float> = backupRepository.progressState
         .map { it.progressPercent * 100f }
@@ -166,60 +213,73 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
         .map { it.timeRemaining }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "--")
 
-    private var backupJob: Job? = null
-
     fun startRealBackup(context: Context? = null) {
-        backupJob?.cancel()
-        backupJob = viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO) {
             val filesToBackup = mutableListOf<FileItem>()
 
-            if (_selectedSheetFiles.value.isNotEmpty() && _selectedBackupType.value == "Selected Files") {
-                filesToBackup.addAll(_selectedSheetFiles.value.filter { it.isSelected })
-            } else {
-                // Collect from selected categories
-                val selectedCategories = _categories.value.filter { it.isSelected }
-                for (cat in selectedCategories) {
-                    filesToBackup.addAll(fileRepository.queryFilesByCategory(cat.categoryType))
+            when (_selectedBackupType.value) {
+                "Selected Files" -> {
+                    if (_selectedSheetFiles.value.isNotEmpty()) {
+                        filesToBackup.addAll(_selectedSheetFiles.value.filter { it.isSelected })
+                    }
                 }
-            }
-
-            if (filesToBackup.isEmpty()) {
-                // Query general documents/downloads so backup always has real items
-                filesToBackup.addAll(fileRepository.queryFilesByCategory(CategoryType.PHOTOS))
+                "Selected Folder" -> {
+                    val folderUriStr = selectedFolderUri.value
+                    if (!folderUriStr.isNullOrBlank()) {
+                        val scanned = fileRepository.scanDocumentTreeRecursively(android.net.Uri.parse(folderUriStr))
+                        filesToBackup.addAll(scanned)
+                    }
+                }
+                "Smart Backup" -> {
+                    val candidateFiles = mutableListOf<FileItem>()
+                    val selectedCategories = _categories.value.filter { it.isSelected }
+                    for (cat in selectedCategories) {
+                        candidateFiles.addAll(fileRepository.queryFilesByCategory(cat.categoryType))
+                    }
+                    val destUri = userSettings.value.defaultBackupUri
+                    val filtered = backupRepository.filterFilesForSmartBackup(candidateFiles, destUri)
+                    filesToBackup.addAll(filtered)
+                }
+                else -> { // Full Backup
+                    val selectedCategories = _categories.value.filter { it.isSelected }
+                    for (cat in selectedCategories) {
+                        filesToBackup.addAll(fileRepository.queryFilesByCategory(cat.categoryType))
+                    }
+                }
             }
 
             val destUri = userSettings.value.defaultBackupUri
             val isCompress = _backupOptions.value.compress
-            val isEncrypt = _backupOptions.value.encrypt
-            val password = backupPassword.value
+            val isEncrypt = _backupOptions.value.encrypt || _backupOptions.value.passwordProtect
+            val pwd = backupPassword.value
             val skipDuplicates = _backupOptions.value.skipDuplicates
+            val selectedCategoryNames = _categories.value
+                .filter { it.isSelected }
+                .joinToString(",") { it.categoryType.name }
 
-            context?.let { ctx ->
-                BackupService.startService(ctx, "Backing up ${filesToBackup.size} files", "Starting backup...")
-            }
+            // Pass sensitive password and staged files ONLY in memory, then immediately clear UI state
+            backupRepository.inMemoryPassword = pwd
+            backupRepository.inMemoryFilesToBackup = filesToBackup
+            backupPassword.value = ""
+            confirmBackupPassword.value = ""
 
-            val result = backupRepository.executeBackup(
-                sourceFiles = filesToBackup,
-                destinationTreeUriString = destUri,
-                isCompress = isCompress,
-                isEncrypt = isEncrypt,
-                password = password,
-                skipDuplicates = skipDuplicates,
-                backupNamePrefix = _selectedBackupType.value.replace(" ", "_")
+            val workData = workDataOf(
+                "DEST_URI" to destUri,
+                "IS_COMPRESS" to isCompress,
+                "IS_ENCRYPT" to isEncrypt,
+                "SKIP_DUPLICATES" to skipDuplicates,
+                "BACKUP_TYPE" to _selectedBackupType.value,
+                "CUSTOM_FOLDER_URI" to (selectedFolderUri.value ?: ""),
+                "SELECTED_CATEGORIES" to selectedCategoryNames
             )
 
-            context?.let { ctx ->
-                BackupService.stopService(ctx)
-                if (result.isSuccess) {
-                    SystemHelper.triggerHapticFeedback(ctx)
-                    SystemHelper.sendNotification(
-                        ctx,
-                        "Backup Completed Successfully",
-                        "Backed up ${result.getOrNull()?.fileCount} files (${formatBytes(result.getOrNull()?.sizeBytes ?: 0)})"
-                    )
-                }
-            }
-            refreshDeviceStorage()
+            val workRequest = OneTimeWorkRequestBuilder<BackupWorker>()
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setInputData(workData)
+                .build()
+
+            WorkManager.getInstance(getApplication())
+                .enqueueUniqueWork(BackupWorker.UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, workRequest)
         }
     }
 
@@ -232,9 +292,11 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cancelBackup() {
-        backupJob?.cancel()
         backupRepository.cancelBackup()
+        WorkManager.getInstance(getApplication()).cancelUniqueWork(BackupWorker.UNIQUE_WORK_NAME)
         BackupService.stopService(getApplication())
+        backupPassword.value = ""
+        confirmBackupPassword.value = ""
     }
 
     // 4. Restore Backups list (from Room database)
@@ -267,18 +329,37 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun restoreBackup(recordId: Int, password: String, onResult: (Boolean, String) -> Unit) {
+    fun restoreBackup(
+        recordId: Int,
+        password: String,
+        customRestoreDir: File? = null,
+        customRestoreTreeUri: String? = null,
+        conflictResolution: ConflictResolution = ConflictResolution.KEEP_BOTH,
+        onResult: (Boolean, String) -> Unit
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             val record = database.backupDao().getBackupRecordById(recordId.toLong())
             if (record == null) {
                 onResult(false, "Backup record not found")
                 return@launch
             }
-            val result = backupRepository.executeRestore(record, password)
+            val result = backupRepository.executeRestore(
+                backupRecord = record,
+                password = password,
+                customRestoreDir = customRestoreDir,
+                customRestoreTreeUri = customRestoreTreeUri,
+                conflictResolution = conflictResolution
+            )
             if (result.isSuccess) {
                 onResult(true, "Successfully restored ${result.getOrNull()} files")
             } else {
-                onResult(false, result.exceptionOrNull()?.localizedMessage ?: "Restore failed")
+                val ex = result.exceptionOrNull()
+                val msg = if (ex is IllegalArgumentException && ex.message?.contains("Incorrect", ignoreCase = true) == true) {
+                    ex.message ?: "Incorrect master password. Decryption failed."
+                } else {
+                    ex?.localizedMessage ?: "Restore failed"
+                }
+                onResult(false, msg)
             }
         }
     }
@@ -534,6 +615,18 @@ class BackupViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     init {
+        viewModelScope.launch {
+            settingsDataStore.settingsFlow.collect { settings ->
+                _backupOptions.update { current ->
+                    current.copy(
+                        compress = settings.isCompressionEnabled,
+                        encrypt = settings.isEncryptionEnabled,
+                        passwordProtect = settings.isEncryptionEnabled,
+                        skipDuplicates = settings.isSkipDuplicatesEnabled
+                    )
+                }
+            }
+        }
         refreshDeviceStorage()
         loadRealCategorySizes()
         loadFolders()

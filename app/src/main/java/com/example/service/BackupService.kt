@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -25,6 +26,7 @@ class BackupService : Service() {
         const val EXTRA_PROGRESS = "EXTRA_PROGRESS"
         const val EXTRA_TITLE = "EXTRA_TITLE"
         const val EXTRA_MESSAGE = "EXTRA_MESSAGE"
+        const val EXTRA_IS_PAUSED = "EXTRA_IS_PAUSED"
 
         fun startService(context: Context, title: String, message: String) {
             val intent = Intent(context, BackupService::class.java).apply {
@@ -39,20 +41,98 @@ class BackupService : Service() {
             }
         }
 
-        fun updateProgress(context: Context, progress: Int, message: String) {
-            val intent = Intent(context, BackupService::class.java).apply {
-                action = ACTION_UPDATE_PROGRESS
-                putExtra(EXTRA_PROGRESS, progress)
-                putExtra(EXTRA_MESSAGE, message)
-            }
-            context.startService(intent)
+        fun updateProgress(context: Context, progress: Int, message: String, isPaused: Boolean = false) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val notif = buildNotification(
+                context = context,
+                title = "Storage Backup",
+                message = message,
+                progress = progress.coerceIn(0, 100),
+                indeterminate = false,
+                isPaused = isPaused
+            )
+            manager?.notify(NOTIFICATION_ID, notif)
         }
 
         fun stopService(context: Context) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.cancel(NOTIFICATION_ID)
             val intent = Intent(context, BackupService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.stopService(intent)
+            } catch (_: Exception) {}
+        }
+
+        fun buildNotification(
+            context: Context,
+            title: String,
+            message: String,
+            progress: Int,
+            indeterminate: Boolean,
+            isPaused: Boolean
+        ): Notification {
+            ensureNotificationChannel(context)
+
+            val openAppIntent = PendingIntent.getActivity(
+                context,
+                0,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            // Pause / Resume action button
+            val pauseResumeIntent = Intent(context, BackupActionReceiver::class.java).apply {
+                action = if (isPaused) BackupActionReceiver.ACTION_RESUME else BackupActionReceiver.ACTION_PAUSE
+            }
+            val pauseResumePending = PendingIntent.getBroadcast(
+                context,
+                1,
+                pauseResumeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            // Cancel action button
+            val cancelIntent = Intent(context, BackupActionReceiver::class.java).apply {
+                action = BackupActionReceiver.ACTION_CANCEL
+            }
+            val cancelPending = PendingIntent.getBroadcast(
+                context,
+                2,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val pauseResumeTitle = if (isPaused) "Resume" else "Pause"
+            val pauseResumeIcon = if (isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setSmallIcon(android.R.drawable.stat_sys_upload)
+                .setContentIntent(openAppIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setProgress(100, progress, indeterminate)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .addAction(pauseResumeIcon, pauseResumeTitle, pauseResumePending)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPending)
+                .build()
+        }
+
+        fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Backup Operations Service",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Shows live progress for backup, restore and cleaner tasks"
+                }
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                manager?.createNotificationChannel(channel)
+            }
         }
     }
 
@@ -60,7 +140,7 @@ class BackupService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        ensureNotificationChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -68,7 +148,7 @@ class BackupService : Service() {
             ACTION_START -> {
                 val title = intent.getStringExtra(EXTRA_TITLE) ?: "Backup in Progress"
                 val message = intent.getStringExtra(EXTRA_MESSAGE) ?: "Processing files..."
-                val notification = buildNotification(title, message, 0, true)
+                val notification = buildNotification(this, title, message, 0, true, false)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
                         NOTIFICATION_ID,
@@ -82,7 +162,8 @@ class BackupService : Service() {
             ACTION_UPDATE_PROGRESS -> {
                 val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
                 val message = intent.getStringExtra(EXTRA_MESSAGE) ?: "Processing..."
-                val notification = buildNotification("Storage Backup", message, progress, false)
+                val isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, false)
+                val notification = buildNotification(this, "Storage Backup", message, progress, false, isPaused)
                 val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 manager.notify(NOTIFICATION_ID, notification)
             }
@@ -92,44 +173,5 @@ class BackupService : Service() {
             }
         }
         return START_NOT_STICKY
-    }
-
-    private fun buildNotification(
-        title: String,
-        message: String,
-        progress: Int,
-        indeterminate: Boolean
-    ): android.app.Notification {
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(title)
-            .setContentText(message)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setProgress(100, progress, indeterminate)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Backup Operations Service",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Shows live progress for backup, restore and cleaner tasks"
-            }
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
-        }
     }
 }

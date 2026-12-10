@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import com.example.model.CategoryType
 import com.example.model.CleanerCategoryItem
 import com.example.model.FileItem
@@ -137,7 +138,9 @@ class FileRepository(private val context: Context) {
                             type = getCategoryLabel(mime),
                             uriString = Uri.fromFile(file).toString(),
                             sizeBytes = file.length(),
-                            mimeType = mime
+                            mimeType = mime,
+                            lastModified = file.lastModified(),
+                            relativePath = "${folder.name}/${file.name}"
                         )
                     )
                 }
@@ -201,7 +204,9 @@ class FileRepository(private val context: Context) {
                             type = getCategoryLabel(mime),
                             uriString = contentUri.toString(),
                             sizeBytes = sizeBytes,
-                            mimeType = mime
+                            mimeType = mime,
+                            lastModified = dateModifiedSec * 1000L,
+                            relativePath = "$folderName/$name"
                         )
                     )
                 }
@@ -261,6 +266,14 @@ class FileRepository(private val context: Context) {
                     val path = cursor.getString(dataCol) ?: ""
                     val contentUri = ContentUris.withAppendedId(collection, id)
 
+                    val categoryLabel = categoryType.name.lowercase().replaceFirstChar { it.uppercase() }
+                    val parentFolder = if (path.isNotBlank()) File(path).parentFile?.name.orEmpty() else ""
+                    val relPath = if (parentFolder.isNotBlank() && !parentFolder.equals(categoryLabel, ignoreCase = true)) {
+                        "$categoryLabel/$parentFolder/$name"
+                    } else {
+                        "$categoryLabel/$name"
+                    }
+
                     list.add(
                         FileItem(
                             id = idCounter++,
@@ -272,7 +285,9 @@ class FileRepository(private val context: Context) {
                             type = getCategoryLabel(mime),
                             uriString = contentUri.toString(),
                             sizeBytes = sizeBytes,
-                            mimeType = mime
+                            mimeType = mime,
+                            lastModified = dateModifiedSec * 1000L,
+                            relativePath = relPath
                         )
                     )
                 }
@@ -281,6 +296,52 @@ class FileRepository(private val context: Context) {
             // Ignore error
         }
         return@withContext list
+    }
+
+    suspend fun scanDocumentTreeRecursively(treeUri: Uri): List<FileItem> = withContext(Dispatchers.IO) {
+        val result = mutableListOf<FileItem>()
+        val rootDoc = try {
+            DocumentFile.fromTreeUri(context, treeUri)
+        } catch (e: Exception) {
+            null
+        } ?: return@withContext emptyList()
+
+        val dateFormat = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+        var idCounter = 1
+        val rootName = rootDoc.name?.takeIf { it.isNotBlank() }
+
+        fun traverse(folder: DocumentFile, relativeDir: String) {
+            val children = folder.listFiles()
+            for (child in children) {
+                val childName = child.name ?: "unnamed"
+                if (child.isDirectory) {
+                    traverse(child, "$relativeDir$childName/")
+                } else if (child.isFile) {
+                    val sizeBytes = child.length()
+                    val mime = child.type ?: getMimeTypeFromExtension(childName.substringAfterLast('.', ""))
+                    result.add(
+                        FileItem(
+                            id = idCounter++,
+                            name = childName,
+                            size = formatBytes(sizeBytes),
+                            date = dateFormat.format(Date(child.lastModified())),
+                            path = child.uri.toString(),
+                            isSelected = true,
+                            type = getCategoryLabel(mime),
+                            uriString = child.uri.toString(),
+                            sizeBytes = sizeBytes,
+                            mimeType = mime,
+                            lastModified = child.lastModified(),
+                            relativePath = "$relativeDir$childName"
+                        )
+                    )
+                }
+            }
+        }
+
+        val initialPrefix = if (rootName != null) "$rootName/" else ""
+        traverse(rootDoc, initialPrefix)
+        result
     }
 
     suspend fun searchFiles(

@@ -37,9 +37,27 @@ interface BackupDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFileHashes(hashes: List<BackedUpFileHash>)
 
-    @Query("SELECT EXISTS(SELECT 1 FROM backed_up_file_hashes WHERE hash = :hash LIMIT 1)")
-    suspend fun isFileHashExists(hash: String): Boolean
+    @Query("SELECT EXISTS(SELECT 1 FROM backed_up_file_hashes WHERE hash = :hash AND destinationKey = :destinationKey LIMIT 1)")
+    suspend fun isFileHashExists(hash: String, destinationKey: String = ""): Boolean
 
-    @Query("SELECT hash FROM backed_up_file_hashes")
-    suspend fun getAllKnownHashes(): List<String>
+    @Query("DELETE FROM backed_up_file_hashes WHERE backupRecordId = :backupRecordId")
+    suspend fun deleteHashesForBackupRecord(backupRecordId: Long)
+
+    @Query("SELECT hash FROM backed_up_file_hashes WHERE destinationKey = :destinationKey")
+    suspend fun getAllKnownHashes(destinationKey: String = ""): List<String>
+
+    @Query("SELECT * FROM backup_records WHERE status = 'Completed' ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLatestSuccessfulBackup(): BackupRecord?
+
+    @Query("SELECT * FROM smart_backup_index WHERE filePath = :filePath LIMIT 1")
+    suspend fun getSmartBackupEntry(filePath: String): com.example.data.entity.SmartBackupEntry?
+
+    @Query("SELECT * FROM smart_backup_index")
+    suspend fun getAllSmartBackupEntries(): List<com.example.data.entity.SmartBackupEntry>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSmartBackupEntries(entries: List<com.example.data.entity.SmartBackupEntry>)
+
+    @Query("DELETE FROM smart_backup_index WHERE destinationKey = :destinationKey")
+    suspend fun clearSmartBackupForDestination(destinationKey: String)
 }

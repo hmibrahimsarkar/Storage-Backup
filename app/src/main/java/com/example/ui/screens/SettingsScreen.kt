@@ -554,6 +554,20 @@ fun SettingsScreen(
 
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
+                                Text("AES-256 Encryption", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("Encrypt backup archives with AES-256 GCM", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(
+                                checked = userSettings.isEncryptionEnabled,
+                                onCheckedChange = {
+                                    scope.launch { viewModel.settingsDataStore.setEncryptionEnabled(it) }
+                                },
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PrimaryPurple)
+                            )
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text("Skip Duplicate Files", color = TextPrimary, fontWeight = FontWeight.SemiBold)
                                 Text("Skip already backed-up hashes", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                             }

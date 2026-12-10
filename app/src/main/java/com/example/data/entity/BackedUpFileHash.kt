@@ -6,7 +6,12 @@ import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "backed_up_file_hashes",
-    indices = [Index(value = ["hash"]), Index(value = ["backupRecordId"])]
+    indices = [
+        Index(value = ["hash"]),
+        Index(value = ["backupRecordId"]),
+        Index(value = ["destinationKey"]),
+        Index(value = ["hash", "destinationKey"])
+    ]
 )
 data class BackedUpFileHash(
     @PrimaryKey(autoGenerate = true)
@@ -14,5 +19,6 @@ data class BackedUpFileHash(
     val hash: String,
     val backupRecordId: Long,
     val filePath: String = "",
+    val destinationKey: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )

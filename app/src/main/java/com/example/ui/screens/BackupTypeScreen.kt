@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Audiotrack
@@ -35,11 +36,12 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -72,6 +74,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -112,7 +116,25 @@ fun BackupTypeScreen(
     val backupOptions by viewModel.backupOptions.collectAsState()
     val selectedFiles by viewModel.selectedSheetFiles.collectAsState()
     val userSettings by viewModel.userSettings.collectAsState()
-    val password by viewModel.backupPassword.collectAsState()
+    val isPasswordValid by viewModel.isPasswordValid.collectAsState()
+    val confirmPassword by viewModel.confirmBackupPassword.collectAsState()
+    val selectedFolderUri by viewModel.selectedFolderUri.collectAsState()
+    val selectedFolderName by viewModel.selectedFolderName.collectAsState()
+
+    val sourceFolderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, flags)
+            } catch (_: Exception) {}
+            val docFile = DocumentFile.fromTreeUri(context, uri)
+            val displayName = docFile?.name ?: uri.lastPathSegment ?: "Chosen Folder"
+            viewModel.setSelectedFolder(uri.toString(), displayName)
+            Toast.makeText(context, "Selected folder to back up: $displayName", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val folderTreeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -138,27 +160,41 @@ fun BackupTypeScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             val pickedList = uris.mapIndexed { index, uri ->
+                try {
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {}
                 var name = "File_${index + 1}"
                 var size = "Unknown"
+                var bytes = 0L
                 context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                     val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
                     if (cursor.moveToFirst()) {
                         if (nameIdx != -1) name = cursor.getString(nameIdx) ?: name
                         if (sizeIdx != -1) {
-                            val bytes = cursor.getLong(sizeIdx)
-                            size = if (bytes > 1024 * 1024) "${bytes / (1024 * 1024)} MB" else "${bytes / 1024} KB"
+                            bytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                            size = when {
+                                bytes >= 1024L * 1024L -> "${bytes / (1024L * 1024L)} MB"
+                                bytes >= 1024L -> "${bytes / 1024L} KB"
+                                else -> "$bytes B"
+                            }
                         }
                     }
                 }
+                val mime = context.contentResolver.getType(uri) ?: "*/*"
                 com.example.model.FileItem(
                     id = (System.currentTimeMillis() % 100000).toInt() + index,
                     name = name,
                     size = size,
                     date = "Today",
-                    path = uri.lastPathSegment ?: "/storage",
+                    path = uri.toString(),
                     isSelected = true,
-                    type = "Document"
+                    type = "SelectedFiles",
+                    uriString = uri.toString(),
+                    sizeBytes = bytes,
+                    mimeType = mime,
+                    lastModified = System.currentTimeMillis(),
+                    relativePath = "SelectedFiles/$name"
                 )
             }
             viewModel.addPickedFiles(pickedList)
@@ -168,7 +204,7 @@ fun BackupTypeScreen(
 
     val backupTypes = listOf(
         BackupTypeItem("Full Backup", Icons.Filled.Storage),
-        BackupTypeItem("Selected Files", Icons.Filled.InsertDriveFile),
+        BackupTypeItem("Selected Files", Icons.AutoMirrored.Filled.InsertDriveFile),
         BackupTypeItem("Selected Folder", Icons.Filled.Folder),
         BackupTypeItem("Smart Backup", Icons.Filled.AutoAwesome)
     )
@@ -217,16 +253,35 @@ fun BackupTypeScreen(
             )
         },
         bottomBar = {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(BackgroundDark)
-                    .padding(16.dp),
-                contentAlignment = Alignment.Center
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                if (!isPasswordValid) {
+                    Text(
+                        text = "Enter a matching master password (minimum 8 characters) to proceed with encryption.",
+                        style = MaterialTheme.typography.bodySmall.copy(color = Color(0xFFE17055), fontSize = 12.sp),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
                 GradientButton(
                     text = "Start Backup",
+                    enabled = isPasswordValid,
                     onClick = {
+                        if (selectedType == "Selected Folder" && selectedFolderUri.isNullOrBlank()) {
+                            Toast.makeText(context, "Please choose a folder to back up first", Toast.LENGTH_SHORT).show()
+                            sourceFolderTreeLauncher.launch(null)
+                            return@GradientButton
+                        }
+                        if (selectedType == "Selected Files" && selectedFiles.none { it.isSelected }) {
+                            Toast.makeText(context, "Please select at least one file to back up", Toast.LENGTH_SHORT).show()
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                            return@GradientButton
+                        }
                         viewModel.setBackupType(selectedType)
                         viewModel.startRealBackup(context)
                         navController.navigate(Screen.BackupProgress.route)
@@ -363,7 +418,7 @@ fun BackupTypeScreen(
                     }
                 }
 
-                if (selectedType == "Selected Files" || selectedType == "Selected Folder") {
+                if (selectedType == "Selected Files") {
                     item(key = "pick_custom_files_card") {
                         Card(
                             modifier = Modifier
@@ -417,11 +472,123 @@ fun BackupTypeScreen(
                                     }
                                 }
                                 Icon(
-                                    imageVector = Icons.Filled.InsertDriveFile,
+                                    imageVector = Icons.AutoMirrored.Filled.InsertDriveFile,
                                     contentDescription = null,
                                     tint = PrimaryPurple,
                                     modifier = Modifier.size(20.dp)
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (selectedType == "Selected Folder") {
+                    item(key = "pick_custom_folder_card") {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    sourceFolderTreeLauncher.launch(null)
+                                }
+                                .testTag("pick_device_folder_card"),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                            border = CardDefaults.outlinedCardBorder().copy(
+                                brush = PrimaryGradient
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(PrimaryPurple.copy(alpha = 0.2f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.FolderOpen,
+                                            contentDescription = null,
+                                            tint = PrimaryPurple,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(14.dp))
+                                    Column {
+                                        Text(
+                                            text = "Choose Folder to Back Up",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                color = TextPrimary
+                                            )
+                                        )
+                                        Text(
+                                            text = if (!selectedFolderUri.isNullOrBlank()) "Folder: $selectedFolderName" else "Tap to select directory (SAF)",
+                                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                        )
+                                    }
+                                }
+                                TextButton(onClick = { sourceFolderTreeLauncher.launch(null) }) {
+                                    Text("Browse", color = PrimaryPurple, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (selectedType == "Smart Backup") {
+                    item(key = "smart_backup_info_card") {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                            border = CardDefaults.outlinedCardBorder().copy(
+                                brush = androidx.compose.ui.graphics.Brush.linearGradient(
+                                    listOf(com.example.ui.theme.AccentCyan.copy(alpha = 0.7f), Color.Transparent)
+                                )
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF163740)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = com.example.ui.theme.AccentCyan,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = "Smart Incremental Backup",
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextPrimary
+                                        )
+                                    )
+                                    Text(
+                                        text = "Only backs up new or changed files since your last successful backup.",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                    )
+                                }
                             }
                         }
                     }
@@ -602,35 +769,83 @@ fun BackupTypeScreen(
                 // Password protect input if encryption or password protect is toggled
                 if (backupOptions.encrypt || backupOptions.passwordProtect) {
                     item(key = "password_input_card") {
+                        val passwordVal by viewModel.backupPassword.collectAsState()
+                        var showPassword by remember { mutableStateOf(false) }
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(containerColor = SurfaceDark),
                             border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.Brush.linearGradient(listOf(OutlineColor, Color.Transparent)))
                         ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Filled.Lock, contentDescription = null, tint = PrimaryPurple, modifier = Modifier.size(20.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "Encryption Key / Password",
+                                        text = "Master Password (AES-256 GCM)",
                                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold, color = TextPrimary)
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Your password is kept in memory during encryption and never saved to disk. Minimum 8 characters required.",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                )
+
                                 OutlinedTextField(
-                                    value = password,
+                                    value = passwordVal,
                                     onValueChange = { viewModel.backupPassword.value = it },
-                                    label = { Text("Master Password (AES-256 GCM)") },
+                                    label = { Text("Master Password") },
                                     singleLine = true,
+                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showPassword = !showPassword }) {
+                                            Icon(
+                                                imageVector = if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                                contentDescription = if (showPassword) "Hide password" else "Show password",
+                                                tint = TextSecondary
+                                            )
+                                        }
+                                    },
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = PrimaryPurple,
                                         unfocusedBorderColor = OutlineColor,
                                         focusedTextColor = TextPrimary,
                                         unfocusedTextColor = TextPrimary
                                     ),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier.fillMaxWidth().testTag("backup_password_input")
                                 )
+
+                                OutlinedTextField(
+                                    value = confirmPassword,
+                                    onValueChange = { viewModel.confirmBackupPassword.value = it },
+                                    label = { Text("Confirm Master Password") },
+                                    singleLine = true,
+                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = PrimaryPurple,
+                                        unfocusedBorderColor = OutlineColor,
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary
+                                    ),
+                                    modifier = Modifier.fillMaxWidth().testTag("backup_confirm_password_input")
+                                )
+
+                                if (passwordVal.isNotEmpty() && passwordVal.length < 8) {
+                                    Text(
+                                        text = "⚠️ Password must be at least 8 characters long",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = Color(0xFFE17055))
+                                    )
+                                } else if (confirmPassword.isNotEmpty() && passwordVal != confirmPassword) {
+                                    Text(
+                                        text = "⚠️ Passwords do not match",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = Color(0xFFE17055))
+                                    )
+                                } else if (passwordVal.length >= 8 && passwordVal == confirmPassword) {
+                                    Text(
+                                        text = "✓ Password verified & ready",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = com.example.ui.theme.SuccessGreen)
+                                    )
+                                }
                             }
                         }
                     }

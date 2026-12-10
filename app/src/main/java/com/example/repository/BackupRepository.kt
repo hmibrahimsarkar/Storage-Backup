@@ -2,29 +2,39 @@ package com.example.repository
 
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import androidx.documentfile.provider.DocumentFile
 import com.example.data.dao.BackupDao
+import com.example.data.database.AppDatabase
 import com.example.data.entity.BackedUpFileHash
 import com.example.data.entity.BackupRecord
+import com.example.data.entity.SmartBackupEntry
+import com.example.model.ConflictResolution
 import com.example.model.FileItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.text.DecimalFormat
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
 import javax.crypto.CipherOutputStream
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -42,7 +52,17 @@ data class BackupProgressInfo(
     val progressPercent: Float = 0f,
     val currentSpeed: String = "0 KB/s",
     val timeRemaining: String = "--",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val totalBytes: Long = 0L,
+    val processedBytes: Long = 0L,
+    val lastRecord: BackupRecord? = null
+)
+
+data class RestoreProgressInfo(
+    val isRestoring: Boolean = false,
+    val completedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val currentFileName: String = ""
 )
 
 class BackupRepository(
@@ -53,10 +73,63 @@ class BackupRepository(
     private val _progressState = MutableStateFlow(BackupProgressInfo())
     val progressState = _progressState.asStateFlow()
 
+    private val _restoreProgressState = MutableStateFlow(RestoreProgressInfo())
+    val restoreProgressState = _restoreProgressState.asStateFlow()
+
     @Volatile
     private var isCancelled = false
     @Volatile
     private var isPaused = false
+
+    // Kept ONLY in memory during job execution and cleared immediately afterward
+    @Volatile
+    var inMemoryPassword: String? = null
+
+    @Volatile
+    var inMemoryFilesToBackup: List<FileItem>? = null
+
+    fun clearInMemoryPassword() {
+        inMemoryPassword = null
+        inMemoryFilesToBackup = null
+    }
+
+    fun resetProgressState() {
+        _progressState.value = BackupProgressInfo()
+    }
+
+    fun markSmartBackupUpToDate() {
+        clearInMemoryPassword()
+        _progressState.value = BackupProgressInfo(
+            isRunning = false,
+            isPaused = false,
+            isFinished = true,
+            isError = false,
+            currentFileName = "All files up to date",
+            completedFiles = 0,
+            totalFiles = 0,
+            progressPercent = 1f,
+            currentSpeed = "0 KB/s",
+            timeRemaining = "Finished",
+            errorMessage = "All files are already backed up (0 new or changed files since last backup).",
+            totalBytes = 0L,
+            processedBytes = 0L,
+            lastRecord = null
+        )
+    }
+
+    companion object {
+        @Volatile
+        private var INSTANCE: BackupRepository? = null
+
+        fun getInstance(context: Context): BackupRepository {
+            return INSTANCE ?: synchronized(this) {
+                val db = AppDatabase.getInstance(context)
+                val repo = BackupRepository(context.applicationContext, db.backupDao())
+                INSTANCE = repo
+                repo
+            }
+        }
+    }
 
     fun getAllRecords(): Flow<List<BackupRecord>> = backupDao.getAllBackupRecords()
 
@@ -64,6 +137,8 @@ class BackupRepository(
         backupDao.getBackupRecordsByDestination(type)
 
     suspend fun deleteRecord(id: Long) = withContext(Dispatchers.IO) {
+        // Scoped hash deletion so deleting a backup does not wrongly skip files
+        backupDao.deleteHashesForBackupRecord(id)
         backupDao.deleteBackupRecordById(id)
     }
 
@@ -87,6 +162,46 @@ class BackupRepository(
         )
     }
 
+    fun resolveDestinationKey(destinationTreeUriString: String): String {
+        if (destinationTreeUriString.isNotBlank()) return destinationTreeUriString
+        val fallback = File(context.getExternalFilesDir(null) ?: context.filesDir, "Backups")
+        return DocumentFile.fromFile(fallback).uri.toString()
+    }
+
+    suspend fun filterFilesForSmartBackup(
+        candidateFiles: List<FileItem>,
+        destinationTreeUriString: String
+    ): List<FileItem> = withContext(Dispatchers.IO) {
+        val destinationKey = resolveDestinationKey(destinationTreeUriString)
+        val indexedEntries = backupDao.getAllSmartBackupEntries()
+            .filter { it.destinationKey == destinationKey }
+            .associateBy { it.filePath }
+
+        candidateFiles.filter { file ->
+            val existing = indexedEntries[file.path]
+            if (existing == null) {
+                // New file not in index
+                true
+            } else if (existing.fileSize != file.sizeBytes || existing.lastModified != file.lastModified) {
+                // Size or last modified timestamp changed
+                true
+            } else {
+                // Potential unchanged file: verify via streaming hash
+                val inStream = openFileInputStream(file)
+                if (inStream != null) {
+                    val currentHash = try {
+                        inStream.use { computeStreamSha256(it) }
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    currentHash != existing.hash
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     suspend fun executeBackup(
         sourceFiles: List<FileItem>,
         destinationTreeUriString: String,
@@ -94,19 +209,46 @@ class BackupRepository(
         isEncrypt: Boolean,
         password: String,
         skipDuplicates: Boolean,
-        backupNamePrefix: String = "Backup"
+        backupNamePrefix: String = "Backup",
+        onProgressNotificationUpdate: ((progressPercent: Int, message: String, isPaused: Boolean) -> Unit)? = null
     ): Result<BackupRecord> = withContext(Dispatchers.IO) {
         isCancelled = false
         isPaused = false
 
         if (sourceFiles.isEmpty()) {
-            return@withContext Result.failure(IllegalArgumentException("No files selected for backup"))
+            val emptyMessage = "No new or selected files to back up"
+            _progressState.value = BackupProgressInfo(
+                isRunning = false,
+                isFinished = true,
+                isError = true,
+                errorMessage = emptyMessage
+            )
+            clearInMemoryPassword()
+            return@withContext Result.failure(IllegalArgumentException(emptyMessage))
+        }
+
+        if (isEncrypt && password.isBlank()) {
+            val pwdError = "Master password is required for encrypted backup"
+            _progressState.value = BackupProgressInfo(
+                isRunning = false,
+                isFinished = true,
+                isError = true,
+                errorMessage = pwdError
+            )
+            clearInMemoryPassword()
+            return@withContext Result.failure(IllegalArgumentException(pwdError))
         }
 
         val totalFilesCount = sourceFiles.size
+        val totalExpectedBytes = sourceFiles.sumOf { it.sizeBytes }
+
         _progressState.value = BackupProgressInfo(
             isRunning = true,
+            isPaused = false,
+            isFinished = false,
+            isError = false,
             totalFiles = totalFilesCount,
+            totalBytes = totalExpectedBytes,
             progressPercent = 0f
         )
 
@@ -115,35 +257,75 @@ class BackupRepository(
         val backupName = "${backupNamePrefix}_$timeString"
 
         // 1. Resolve destination directory
-        val destDirFile: DocumentFile? = if (destinationTreeUriString.isNotBlank()) {
+        var localFallbackFolder: File? = null
+        val destDirDoc: DocumentFile? = if (destinationTreeUriString.isNotBlank()) {
             try {
                 val treeUri = Uri.parse(destinationTreeUriString)
-                DocumentFile.fromTreeUri(context, treeUri)
-            } catch (e: Exception) {
+                when (treeUri.scheme) {
+                    "content" -> DocumentFile.fromTreeUri(context, treeUri)
+                    "file" -> treeUri.path?.let { p ->
+                        val dir = File(p).apply { if (!exists()) mkdirs() }
+                        localFallbackFolder = dir
+                        DocumentFile.fromFile(dir)
+                    }
+                    else -> null
+                }
+            } catch (_: Exception) {
                 null
             }
         } else null
 
-        // If treeUri not set or inaccessible, fallback to external files dir or internal backup folder
-        val targetFolder = destDirFile ?: run {
+        val targetFolder = destDirDoc ?: run {
             val fallback = File(context.getExternalFilesDir(null) ?: context.filesDir, "Backups")
             if (!fallback.exists()) fallback.mkdirs()
+            localFallbackFolder = fallback
             DocumentFile.fromFile(fallback)
         }
 
+        val destinationKey = resolveDestinationKey(destinationTreeUriString)
+
         var totalBytesProcessed = 0L
         var completedFiles = 0
-        val startTime = System.currentTimeMillis()
         val savedHashes = mutableListOf<BackedUpFileHash>()
+        val savedSmartEntries = mutableListOf<SmartBackupEntry>()
+
+        val movingAverage = MovingAverageSpeed(windowDurationMs = 4000L)
+        movingAverage.record(System.currentTimeMillis(), 0L)
+
+        // Track all created partial files for safe cleanup on cancellation/failure
+        val createdPartialDocs = mutableListOf<Pair<DocumentFile?, File?>>()
+        val usedZipEntryPaths = mutableSetOf<String>()
+
+        suspend fun waitIfPaused(currentPercent: Float, currentName: String) {
+            if (isPaused && !isCancelled) {
+                onProgressNotificationUpdate?.invoke(
+                    (currentPercent * 100).toInt(),
+                    "Paused ($completedFiles of $totalFilesCount files)",
+                    true
+                )
+                while (isPaused && !isCancelled) {
+                    delay(200)
+                }
+                if (!isCancelled) {
+                    onProgressNotificationUpdate?.invoke(
+                        (currentPercent * 100).toInt(),
+                        "$completedFiles of $totalFilesCount files ($currentName)",
+                        false
+                    )
+                }
+            }
+        }
 
         try {
             if (isCompress) {
-                // Zip backup
                 val zipFileName = if (isEncrypt) "$backupName.enc" else "$backupName.zip"
-                val destDoc = targetFolder.createFile("application/octet-stream", zipFileName)
+                val createdDestDoc = targetFolder.createFile("application/octet-stream", zipFileName)
                     ?: throw IllegalStateException("Could not create destination file: $zipFileName")
 
-                val rawOut: OutputStream = context.contentResolver.openOutputStream(destDoc.uri)
+                val createdLocalFile = localFallbackFolder?.let { File(it, zipFileName) }
+                createdPartialDocs.add(createdDestDoc to createdLocalFile)
+
+                val rawOut: OutputStream = context.contentResolver.openOutputStream(createdDestDoc.uri)
                     ?: throw IllegalStateException("Could not open destination output stream")
 
                 val finalOut = if (isEncrypt) {
@@ -154,103 +336,247 @@ class BackupRepository(
 
                 ZipOutputStream(finalOut).use { zipOut ->
                     for (fileItem in sourceFiles) {
-                        while (isPaused && !isCancelled) {
-                            kotlinx.coroutines.delay(200)
+                        val basePercent = if (totalExpectedBytes > 0) {
+                            (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
                         }
+                        waitIfPaused(basePercent, fileItem.name)
                         if (isCancelled) break
 
                         _progressState.value = _progressState.value.copy(
                             currentFileName = fileItem.name,
                             completedFiles = completedFiles,
-                            progressPercent = (completedFiles.toFloat() / totalFilesCount.toFloat())
+                            progressPercent = basePercent
                         )
 
-                        val inputStream = openFileInputStream(fileItem)
-                        if (inputStream != null) {
-                            inputStream.use { input ->
-                                // Calculate hash if duplicate check enabled
-                                val fileBytes = input.readBytes()
-                                val hash = computeSha256(fileBytes)
+                        // PASS 1: Streaming Hash calculation (32 KB chunks, never loads whole file into RAM)
+                        val hash = openFileInputStream(fileItem)?.use { input ->
+                            computeStreamSha256(input)
+                        } ?: ""
 
-                                if (skipDuplicates && backupDao.isFileHashExists(hash)) {
-                                    // Skip duplicate
-                                    completedFiles++
-                                    return@use
+                        if (skipDuplicates && hash.isNotBlank() && backupDao.isFileHashExists(hash, destinationKey)) {
+                            completedFiles++
+                            continue
+                        }
+
+                        // PASS 2: Streaming Copy into Zip
+                        if (hash.isNotBlank()) {
+                            val relativePath = buildSafeZipPath(fileItem, usedZipEntryPaths)
+                            val entry = ZipEntry(relativePath)
+                            zipOut.putNextEntry(entry)
+
+                            openFileInputStream(fileItem)?.use { input ->
+                                val buffer = ByteArray(32768)
+                                var bytesRead: Int
+                                while (input.read(buffer).also { bytesRead = it } != -1) {
+                                    val livePercent = if (totalExpectedBytes > 0) {
+                                        (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
+                                    }
+                                    waitIfPaused(livePercent, fileItem.name)
+                                    if (isCancelled) break
+
+                                    zipOut.write(buffer, 0, bytesRead)
+                                    totalBytesProcessed += bytesRead
+
+                                    val now = System.currentTimeMillis()
+                                    movingAverage.record(now, totalBytesProcessed)
+                                    val currentSpeedBytes = movingAverage.getSpeedBytesPerSec()
+                                    val remainingBytes = (totalExpectedBytes - totalBytesProcessed).coerceAtLeast(0L)
+                                    val timeRemSec = if (currentSpeedBytes > 1024L) remainingBytes / currentSpeedBytes else 0L
+
+                                    _progressState.value = _progressState.value.copy(
+                                        processedBytes = totalBytesProcessed,
+                                        progressPercent = if (totalExpectedBytes > 0) {
+                                            (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                                        } else {
+                                            (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
+                                        },
+                                        currentSpeed = formatSpeed(currentSpeedBytes),
+                                        timeRemaining = formatTimeRemaining(timeRemSec, currentSpeedBytes, remainingBytes)
+                                    )
                                 }
+                            }
+                            zipOut.closeEntry()
 
-                                val entry = ZipEntry(fileItem.name)
-                                zipOut.putNextEntry(entry)
-                                zipOut.write(fileBytes)
-                                zipOut.closeEntry()
-
-                                totalBytesProcessed += fileBytes.size
-                                savedHashes.add(BackedUpFileHash(hash = hash, backupRecordId = 0, filePath = fileItem.path))
+                            if (!isCancelled) {
+                                savedHashes.add(
+                                    BackedUpFileHash(
+                                        hash = hash,
+                                        backupRecordId = 0,
+                                        filePath = fileItem.path,
+                                        destinationKey = destinationKey
+                                    )
+                                )
+                                savedSmartEntries.add(
+                                    SmartBackupEntry(
+                                        filePath = fileItem.path,
+                                        fileSize = fileItem.sizeBytes,
+                                        lastModified = fileItem.lastModified,
+                                        hash = hash,
+                                        destinationKey = destinationKey
+                                    )
+                                )
                             }
                         }
 
                         completedFiles++
-                        val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000).coerceAtLeast(1)
-                        val speedBytesPerSec = totalBytesProcessed / elapsedSec
-                        val speedText = formatSpeed(speedBytesPerSec)
-                        val remainingFiles = totalFilesCount - completedFiles
-                        val timeRemaining = if (speedBytesPerSec > 0 && remainingFiles > 0) {
-                            "${(remainingFiles * 2)}s"
-                        } else "Finishing..."
+                        val currentSpeedBytes = movingAverage.getSpeedBytesPerSec()
+                        val remainingBytes = (totalExpectedBytes - totalBytesProcessed).coerceAtLeast(0L)
+                        val timeRemSec = if (currentSpeedBytes > 1024L) remainingBytes / currentSpeedBytes else 0L
+
+                        val currentPercent = if (totalExpectedBytes > 0) {
+                            (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
+                        }
 
                         _progressState.value = _progressState.value.copy(
                             completedFiles = completedFiles,
-                            progressPercent = (completedFiles.toFloat() / totalFilesCount.toFloat()),
-                            currentSpeed = speedText,
-                            timeRemaining = timeRemaining
+                            processedBytes = totalBytesProcessed,
+                            progressPercent = currentPercent,
+                            currentSpeed = formatSpeed(currentSpeedBytes),
+                            timeRemaining = formatTimeRemaining(timeRemSec, currentSpeedBytes, remainingBytes)
+                        )
+
+                        onProgressNotificationUpdate?.invoke(
+                            (currentPercent * 100).toInt(),
+                            "$completedFiles of $totalFilesCount files (${fileItem.name})",
+                            isPaused
                         )
                     }
                 }
             } else {
-                // Copy individual files
+                // Copy individual files with streaming
                 for (fileItem in sourceFiles) {
-                    while (isPaused && !isCancelled) {
-                        kotlinx.coroutines.delay(200)
+                    val basePercent = if (totalExpectedBytes > 0) {
+                        (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
                     }
+                    waitIfPaused(basePercent, fileItem.name)
                     if (isCancelled) break
 
                     _progressState.value = _progressState.value.copy(
                         currentFileName = fileItem.name,
                         completedFiles = completedFiles,
-                        progressPercent = (completedFiles.toFloat() / totalFilesCount.toFloat())
+                        progressPercent = basePercent
                     )
 
-                    val destName = if (isEncrypt) "${fileItem.name}.enc" else fileItem.name
-                    val destDoc = targetFolder.createFile(fileItem.mimeType, destName)
-                    if (destDoc != null) {
+                    // Pass 1: Streaming Hash
+                    val hash = openFileInputStream(fileItem)?.use { input ->
+                        computeStreamSha256(input)
+                    } ?: ""
+
+                    if (skipDuplicates && hash.isNotBlank() && backupDao.isFileHashExists(hash, destinationKey)) {
+                        completedFiles++
+                        continue
+                    }
+
+                    // Pass 2: Stream copy
+                    val safeName = buildSafeZipPath(fileItem, usedZipEntryPaths).replace('/', '_')
+                    val destName = if (isEncrypt) "$safeName.enc" else safeName
+                    val fileDoc = targetFolder.createFile(fileItem.mimeType, destName)
+                    if (fileDoc != null) {
+                        val localFile = localFallbackFolder?.let { File(it, destName) }
+                        createdPartialDocs.add(fileDoc to localFile)
+
                         val inStream = openFileInputStream(fileItem)
-                        val outStream = context.contentResolver.openOutputStream(destDoc.uri)
+                        val outStream = context.contentResolver.openOutputStream(fileDoc.uri)
 
                         if (inStream != null && outStream != null) {
                             val finalOut = if (isEncrypt) wrapWithAesEncryption(outStream, password) else outStream
                             inStream.use { input ->
                                 finalOut.use { output ->
-                                    val buffer = ByteArray(8192)
+                                    val buffer = ByteArray(32768)
                                     var read: Int
                                     while (input.read(buffer).also { read = it } != -1) {
+                                        val livePercent = if (totalExpectedBytes > 0) {
+                                            (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                                        } else {
+                                            (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
+                                        }
+                                        waitIfPaused(livePercent, fileItem.name)
+                                        if (isCancelled) break
+
                                         output.write(buffer, 0, read)
                                         totalBytesProcessed += read
+
+                                        val now = System.currentTimeMillis()
+                                        movingAverage.record(now, totalBytesProcessed)
+                                        val currentSpeedBytes = movingAverage.getSpeedBytesPerSec()
+                                        val remainingBytes = (totalExpectedBytes - totalBytesProcessed).coerceAtLeast(0L)
+                                        val timeRemSec = if (currentSpeedBytes > 1024L) remainingBytes / currentSpeedBytes else 0L
+
+                                        _progressState.value = _progressState.value.copy(
+                                            processedBytes = totalBytesProcessed,
+                                            progressPercent = if (totalExpectedBytes > 0) {
+                                                (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                                            } else {
+                                                (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
+                                            },
+                                            currentSpeed = formatSpeed(currentSpeedBytes),
+                                            timeRemaining = formatTimeRemaining(timeRemSec, currentSpeedBytes, remainingBytes)
+                                        )
                                     }
                                     output.flush()
                                 }
                             }
                         }
+
+                        if (!isCancelled && hash.isNotBlank()) {
+                            savedHashes.add(
+                                BackedUpFileHash(
+                                    hash = hash,
+                                    backupRecordId = 0,
+                                    filePath = fileItem.path,
+                                    destinationKey = destinationKey
+                                )
+                            )
+                            savedSmartEntries.add(
+                                SmartBackupEntry(
+                                    filePath = fileItem.path,
+                                    fileSize = fileItem.sizeBytes,
+                                    lastModified = fileItem.lastModified,
+                                    hash = hash,
+                                    destinationKey = destinationKey
+                                )
+                            )
+                        }
                     }
 
                     completedFiles++
-                    val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000).coerceAtLeast(1)
-                    val speedBytesPerSec = totalBytesProcessed / elapsedSec
+                    val currentSpeedBytes = movingAverage.getSpeedBytesPerSec()
+                    val remainingBytes = (totalExpectedBytes - totalBytesProcessed).coerceAtLeast(0L)
+                    val timeRemSec = if (currentSpeedBytes > 1024L) remainingBytes / currentSpeedBytes else 0L
+
+                    val currentPercent = if (totalExpectedBytes > 0) {
+                        (totalBytesProcessed.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        (completedFiles.toFloat() / totalFilesCount.toFloat()).coerceIn(0f, 1f)
+                    }
 
                     _progressState.value = _progressState.value.copy(
                         completedFiles = completedFiles,
-                        progressPercent = (completedFiles.toFloat() / totalFilesCount.toFloat()),
-                        currentSpeed = formatSpeed(speedBytesPerSec)
+                        processedBytes = totalBytesProcessed,
+                        progressPercent = currentPercent,
+                        currentSpeed = formatSpeed(currentSpeedBytes),
+                        timeRemaining = formatTimeRemaining(timeRemSec, currentSpeedBytes, remainingBytes)
+                    )
+
+                    onProgressNotificationUpdate?.invoke(
+                        (currentPercent * 100).toInt(),
+                        "$completedFiles of $totalFilesCount files (${fileItem.name})",
+                        isPaused
                     )
                 }
+            }
+
+            if (isCancelled) {
+                deletePartialOutputsSafely(createdPartialDocs)
+                throw IllegalStateException("Backup cancelled by user")
             }
 
             val record = BackupRecord(
@@ -258,12 +584,12 @@ class BackupRepository(
                 timestamp = timestamp,
                 sizeBytes = totalBytesProcessed,
                 fileCount = completedFiles,
-                status = if (isCancelled) "Failed" else "Completed",
+                status = "Completed",
                 destinationType = "Local",
                 destinationUri = targetFolder.uri.toString(),
                 isEncrypted = isEncrypt,
                 isCompressed = isCompress,
-                errorMessage = if (isCancelled) "Cancelled by user" else null
+                errorMessage = null
             )
 
             val recordId = backupDao.insertBackupRecord(record)
@@ -271,18 +597,30 @@ class BackupRepository(
                 val hashesWithId = savedHashes.map { it.copy(backupRecordId = recordId) }
                 backupDao.insertFileHashes(hashesWithId)
             }
+            if (savedSmartEntries.isNotEmpty()) {
+                backupDao.upsertSmartBackupEntries(savedSmartEntries)
+            }
+
+            val finalRecord = record.copy(id = recordId)
 
             _progressState.value = _progressState.value.copy(
                 isRunning = false,
                 isFinished = true,
-                isError = isCancelled,
+                isError = false,
                 progressPercent = 1.0f,
-                errorMessage = if (isCancelled) "Backup cancelled" else null
+                completedFiles = completedFiles,
+                processedBytes = totalBytesProcessed,
+                currentSpeed = "0 KB/s",
+                timeRemaining = "Finished",
+                lastRecord = finalRecord
             )
 
-            return@withContext Result.success(record.copy(id = recordId))
+            return@withContext Result.success(finalRecord)
 
         } catch (e: Exception) {
+            deletePartialOutputsSafely(createdPartialDocs)
+
+            val isCancelledError = isCancelled || e.message?.contains("cancelled", ignoreCase = true) == true
             val failedRecord = BackupRecord(
                 name = backupName,
                 timestamp = timestamp,
@@ -293,7 +631,7 @@ class BackupRepository(
                 destinationUri = targetFolder.uri.toString(),
                 isEncrypted = isEncrypt,
                 isCompressed = isCompress,
-                errorMessage = e.localizedMessage ?: "Unknown backup error"
+                errorMessage = if (isCancelledError) "Cancelled by user" else (e.localizedMessage ?: "Unknown backup error")
             )
             backupDao.insertBackupRecord(failedRecord)
 
@@ -301,66 +639,364 @@ class BackupRepository(
                 isRunning = false,
                 isFinished = true,
                 isError = true,
-                errorMessage = e.localizedMessage ?: "Error during backup execution"
+                errorMessage = if (isCancelledError) "Backup cancelled" else (e.localizedMessage ?: "Error during backup execution"),
+                lastRecord = failedRecord
             )
             return@withContext Result.failure(e)
+        } finally {
+            clearInMemoryPassword()
         }
+    }
+
+    private fun deletePartialOutputsSafely(createdOutputs: List<Pair<DocumentFile?, File?>>) {
+        for ((destDoc, localFile) in createdOutputs) {
+            try {
+                destDoc?.delete()
+            } catch (_: Exception) {}
+            try {
+                if (localFile?.exists() == true) {
+                    localFile.delete()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Resolves a ZIP entry path safely inside [baseDir] and throws [SecurityException] if it attempts
+     * directory traversal (zip-slip).
+     */
+    fun resolveSafeZipDestination(baseDir: File, entryName: String): File {
+        if (entryName.contains('\u0000')) {
+            throw SecurityException("Zip entry contains illegal null byte: $entryName")
+        }
+        val normalizedBase = baseDir.canonicalFile
+        val canonicalTargetDir = normalizedBase.path
+        val destinationFile = File(normalizedBase, entryName).canonicalFile
+        val expectedPrefix = if (canonicalTargetDir.endsWith(File.separator)) {
+            canonicalTargetDir
+        } else {
+            canonicalTargetDir + File.separator
+        }
+        if (destinationFile.path != canonicalTargetDir && !destinationFile.path.startsWith(expectedPrefix)) {
+            throw SecurityException("Zip entry attempted directory traversal (zip-slip): $entryName")
+        }
+        return destinationFile
     }
 
     suspend fun executeRestore(
         backupRecord: BackupRecord,
-        password: String = ""
+        password: String = "",
+        customRestoreDir: File? = null,
+        customRestoreTreeUri: String? = null,
+        conflictResolution: ConflictResolution = ConflictResolution.KEEP_BOTH,
+        onProgress: ((completedFiles: Int, totalFiles: Int, currentFile: String) -> Unit)? = null
     ): Result<Int> = withContext(Dispatchers.IO) {
+        _restoreProgressState.value = RestoreProgressInfo(
+            isRestoring = true,
+            completedFiles = 0,
+            totalFiles = backupRecord.fileCount.coerceAtLeast(1),
+            currentFileName = "Preparing archive..."
+        )
         try {
-            val restoreFolder = File(
-                context.getExternalFilesDir(null) ?: context.filesDir,
-                "Restored_${backupRecord.name}"
-            )
-            if (!restoreFolder.exists()) restoreFolder.mkdirs()
-
-            var restoredCount = 0
             val treeUri = Uri.parse(backupRecord.destinationUri)
-            val docDir = DocumentFile.fromTreeUri(context, treeUri)
-                ?: DocumentFile.fromFile(File(treeUri.path ?: ""))
+            val docDir = if (treeUri.scheme == "content") {
+                try {
+                    DocumentFile.fromTreeUri(context, treeUri)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            } ?: DocumentFile.fromFile(File(treeUri.path ?: ""))
 
             val files = docDir.listFiles()
             val targetBackupFile = files.find { it.name?.startsWith(backupRecord.name) == true }
                 ?: files.firstOrNull()
+                ?: throw IllegalStateException("Backup archive file not found at destination")
 
-            if (targetBackupFile != null) {
-                val inStream = context.contentResolver.openInputStream(targetBackupFile.uri)
-                    ?: throw IllegalStateException("Cannot read backup archive")
+            val rawInStream = context.contentResolver.openInputStream(targetBackupFile.uri)
+                ?: throw IllegalStateException("Cannot read backup archive")
 
+            val safTargetRoot: DocumentFile? = if (!customRestoreTreeUri.isNullOrBlank()) {
+                DocumentFile.fromTreeUri(context, Uri.parse(customRestoreTreeUri))
+            } else null
+
+            val baseDir: File = customRestoreDir ?: resolveDefaultRestoreDirectory(backupRecord.name)
+            if (safTargetRoot == null && !baseDir.exists()) {
+                baseDir.mkdirs()
+            }
+
+            var restoredCount = 0
+            val totalExpectedFiles = backupRecord.fileCount.coerceAtLeast(1)
+
+            rawInStream.use { rawIn ->
                 val decryptedStream = if (backupRecord.isEncrypted) {
-                    unwrapAesDecryption(inStream, password)
-                } else inStream
+                    unwrapAesDecryption(rawIn, password)
+                } else {
+                    rawIn
+                }
 
                 if (backupRecord.isCompressed) {
                     ZipInputStream(decryptedStream).use { zipIn ->
                         var entry = zipIn.nextEntry
                         while (entry != null) {
-                            val outFile = File(restoreFolder, entry.name)
-                            outFile.outputStream().use { out ->
-                                zipIn.copyTo(out)
+                            // 1. Always enforce ZIP-SLIP rejection first
+                            val destinationFile = resolveSafeZipDestination(baseDir, entry.name)
+
+                            if (safTargetRoot != null) {
+                                // Restore directly to SAF DocumentTree
+                                if (!entry.isDirectory) {
+                                    restoredCount += writeZipEntryToSafTree(
+                                        root = safTargetRoot,
+                                        entryPath = entry.name,
+                                        zipIn = zipIn,
+                                        conflictResolution = conflictResolution
+                                    )
+                                }
+                            } else {
+                                if (entry.isDirectory) {
+                                    destinationFile.mkdirs()
+                                } else {
+                                    destinationFile.parentFile?.mkdirs()
+                                    val fileToWrite = resolveConflict(destinationFile, baseDir, conflictResolution)
+                                    if (fileToWrite != null) {
+                                        fileToWrite.outputStream().use { out ->
+                                            zipIn.copyTo(out)
+                                        }
+                                        restoredCount++
+                                    }
+                                }
                             }
-                            restoredCount++
+
+                            _restoreProgressState.value = RestoreProgressInfo(
+                                isRestoring = true,
+                                completedFiles = restoredCount,
+                                totalFiles = totalExpectedFiles,
+                                currentFileName = entry.name
+                            )
+                            onProgress?.invoke(restoredCount, totalExpectedFiles, entry.name)
+
                             zipIn.closeEntry()
                             entry = zipIn.nextEntry
                         }
+
+                        // If encrypted and 0 entries found, drain underlying decrypting stream so GCM tag check executes
+                        if (backupRecord.isEncrypted && restoredCount == 0) {
+                            val drainBuffer = ByteArray(4096)
+                            while (decryptedStream.read(drainBuffer) != -1) {
+                                // Drain to reach EOF and verify GCM tag
+                            }
+                        }
                     }
                 } else {
-                    val outFile = File(restoreFolder, targetBackupFile.name?.removeSuffix(".enc") ?: "restored_file")
-                    outFile.outputStream().use { out ->
-                        decryptedStream.copyTo(out)
+                    val rawName = targetBackupFile.name?.removeSuffix(".enc") ?: "restored_file"
+                    val destinationFile = resolveSafeZipDestination(baseDir, rawName)
+
+                    if (safTargetRoot != null) {
+                        restoredCount += writeStreamToSafTree(
+                            root = safTargetRoot,
+                            entryPath = rawName,
+                            input = decryptedStream,
+                            conflictResolution = conflictResolution
+                        )
+                    } else {
+                        destinationFile.parentFile?.mkdirs()
+                        val fileToWrite = resolveConflict(destinationFile, baseDir, conflictResolution)
+                        if (fileToWrite != null) {
+                            fileToWrite.outputStream().use { out ->
+                                decryptedStream.copyTo(out)
+                            }
+                            restoredCount++
+                        }
                     }
-                    restoredCount++
+                    _restoreProgressState.value = RestoreProgressInfo(
+                        isRestoring = true,
+                        completedFiles = restoredCount,
+                        totalFiles = 1,
+                        currentFileName = rawName
+                    )
+                    onProgress?.invoke(restoredCount, 1, rawName)
                 }
             }
 
             Result.success(restoredCount)
         } catch (e: Exception) {
-            Result.failure(e)
+            if (isGcmAuthFailure(e)) {
+                Result.failure(IllegalArgumentException("Incorrect master password. Decryption failed."))
+            } else {
+                Result.failure(e)
+            }
+        } finally {
+            _restoreProgressState.value = RestoreProgressInfo(isRestoring = false)
         }
+    }
+
+    private fun resolveDefaultRestoreDirectory(backupName: String): File {
+        val publicDownload = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val candidateDownload = if (publicDownload != null) {
+            File(publicDownload, "StorageBackupRestored/$backupName")
+        } else null
+
+        if (candidateDownload != null && (candidateDownload.exists() || candidateDownload.mkdirs()) && candidateDownload.canWrite()) {
+            return candidateDownload
+        }
+
+        val publicDocs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val candidateDocs = if (publicDocs != null) {
+            File(publicDocs, "StorageBackupRestored/$backupName")
+        } else null
+
+        if (candidateDocs != null && (candidateDocs.exists() || candidateDocs.mkdirs()) && candidateDocs.canWrite()) {
+            return candidateDocs
+        }
+
+        val appDocs = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
+            ?: context.getExternalFilesDir(null)
+            ?: context.filesDir
+        return File(appDocs, "Restored_$backupName").apply { mkdirs() }
+    }
+
+    private fun writeZipEntryToSafTree(
+        root: DocumentFile,
+        entryPath: String,
+        zipIn: ZipInputStream,
+        conflictResolution: ConflictResolution
+    ): Int {
+        return writeStreamToSafTree(root, entryPath, zipIn, conflictResolution)
+    }
+
+    private fun writeStreamToSafTree(
+        root: DocumentFile,
+        entryPath: String,
+        input: InputStream,
+        conflictResolution: ConflictResolution
+    ): Int {
+        val segments = entryPath.replace('\\', '/').split('/').filter { it.isNotBlank() && it != "." }
+        if (segments.isEmpty()) return 0
+
+        var currentDir = root
+        for (i in 0 until segments.size - 1) {
+            val dirName = segments[i]
+            val existingDir = currentDir.findFile(dirName)
+            currentDir = if (existingDir != null && existingDir.isDirectory) {
+                existingDir
+            } else {
+                currentDir.createDirectory(dirName)
+                    ?: throw IllegalStateException("Cannot create restore directory: $dirName")
+            }
+        }
+
+        val originalName = segments.last()
+        val existingFile = currentDir.findFile(originalName)
+        val targetName: String = if (existingFile != null) {
+            when (conflictResolution) {
+                ConflictResolution.SKIP -> return 0
+                ConflictResolution.REPLACE -> {
+                    existingFile.delete()
+                    originalName
+                }
+                ConflictResolution.KEEP_BOTH -> {
+                    val base = originalName.substringBeforeLast('.')
+                    val ext = if (originalName.contains('.')) ".${originalName.substringAfterLast('.')}" else ""
+                    var counter = 1
+                    var candidate = "$base ($counter)$ext"
+                    while (currentDir.findFile(candidate) != null) {
+                        counter++
+                        candidate = "$base ($counter)$ext"
+                    }
+                    candidate
+                }
+            }
+        } else {
+            originalName
+        }
+
+        val targetDoc = currentDir.createFile("application/octet-stream", targetName)
+            ?: throw IllegalStateException("Cannot create restored file: $targetName")
+
+        val outStream = context.contentResolver.openOutputStream(targetDoc.uri)
+            ?: throw IllegalStateException("Cannot open output stream for restored file: $targetName")
+
+        outStream.use { out ->
+            val buffer = ByteArray(32768)
+            var read: Int
+            while (input.read(buffer).also { read = it } != -1) {
+                out.write(buffer, 0, read)
+            }
+            out.flush()
+        }
+        return 1
+    }
+
+    private fun isGcmAuthFailure(throwable: Throwable): Boolean {
+        var current: Throwable? = throwable
+        while (current != null) {
+            if (current is AEADBadTagException ||
+                current is BadPaddingException ||
+                current.message?.contains("Tag mismatch", ignoreCase = true) == true ||
+                current.message?.contains("mac check in GCM failed", ignoreCase = true) == true ||
+                current.message?.contains("AEADBadTagException", ignoreCase = true) == true
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun resolveConflict(
+        destinationFile: File,
+        baseDir: File,
+        resolution: ConflictResolution
+    ): File? {
+        if (!destinationFile.exists()) return destinationFile
+
+        return when (resolution) {
+            ConflictResolution.SKIP -> null
+            ConflictResolution.REPLACE -> {
+                destinationFile.delete()
+                destinationFile
+            }
+            ConflictResolution.KEEP_BOTH -> {
+                val parent = destinationFile.parentFile ?: baseDir
+                val baseName = destinationFile.nameWithoutExtension
+                val ext = if (destinationFile.extension.isNotBlank()) ".${destinationFile.extension}" else ""
+                var counter = 1
+                var candidate = File(parent, "$baseName ($counter)$ext")
+                while (candidate.exists()) {
+                    counter++
+                    candidate = File(parent, "$baseName ($counter)$ext")
+                }
+                candidate
+            }
+        }
+    }
+
+    private fun buildSafeZipPath(fileItem: FileItem, usedPaths: MutableSet<String>): String {
+        val rawPath = fileItem.relativePath.ifBlank {
+            "${fileItem.type}/${fileItem.name}"
+        }
+        val normalized = rawPath.replace('\\', '/').trimStart('/')
+
+        if (normalized !in usedPaths) {
+            usedPaths.add(normalized)
+            return normalized
+        }
+
+        val dir = normalized.substringBeforeLast('/', "")
+        val fullName = normalized.substringAfterLast('/')
+        val base = fullName.substringBeforeLast('.')
+        val ext = if (fullName.contains('.')) ".${fullName.substringAfterLast('.')}" else ""
+        val dirPrefix = if (dir.isNotEmpty()) "$dir/" else ""
+
+        var counter = 1
+        var candidate = "$dirPrefix$base ($counter)$ext"
+        while (candidate in usedPaths) {
+            counter++
+            candidate = "$dirPrefix$base ($counter)$ext"
+        }
+        usedPaths.add(candidate)
+        return candidate
     }
 
     private fun openFileInputStream(fileItem: FileItem): InputStream? {
@@ -370,13 +1006,24 @@ class BackupRepository(
             } else if (fileItem.path.isNotBlank()) {
                 File(fileItem.path).inputStream()
             } else null
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
 
-    // --- AES-256 GCM PBKDF2 ENCRYPTION HELPERS ---
-    private fun wrapWithAesEncryption(outputStream: OutputStream, password: String): OutputStream {
+    // --- STREAMING SHA-256 HASH COMPUTATION ---
+    fun computeStreamSha256(inputStream: InputStream, bufferSize: Int = 32768): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(bufferSize)
+        var read: Int
+        while (inputStream.read(buffer).also { read = it } != -1) {
+            digest.update(buffer, 0, read)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    // --- AES-256 GCM PBKDF2 STREAMING ENCRYPTION HELPERS ---
+    fun wrapWithAesEncryption(outputStream: OutputStream, password: String): OutputStream {
         val salt = ByteArray(16).apply { SecureRandom().nextBytes(this) }
         val iv = ByteArray(12).apply { SecureRandom().nextBytes(this) }
 
@@ -393,12 +1040,12 @@ class BackupRepository(
         return CipherOutputStream(outputStream, cipher)
     }
 
-    private fun unwrapAesDecryption(inputStream: InputStream, password: String): InputStream {
+    fun unwrapAesDecryption(inputStream: InputStream, password: String): InputStream {
         val salt = ByteArray(16)
         val iv = ByteArray(12)
 
-        val readSalt = inputStream.read(salt)
-        val readIv = inputStream.read(iv)
+        val readSalt = readFully(inputStream, salt)
+        val readIv = readFully(inputStream, iv)
         if (readSalt != 16 || readIv != 12) {
             throw IllegalArgumentException("Invalid encrypted backup header")
         }
@@ -410,15 +1057,20 @@ class BackupRepository(
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
 
-        return CipherInputStream(inputStream, cipher)
+        return GcmDecryptingInputStream(inputStream, cipher)
     }
 
-    private fun computeSha256(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        return digest.digest(bytes).joinToString("") { "%02x".format(it) }
+    private fun readFully(inputStream: InputStream, dest: ByteArray): Int {
+        var total = 0
+        while (total < dest.size) {
+            val read = inputStream.read(dest, total, dest.size - total)
+            if (read == -1) break
+            total += read
+        }
+        return total
     }
 
-    private fun formatSpeed(bytesPerSec: Long): String {
+    fun formatSpeed(bytesPerSec: Long): String {
         return when {
             bytesPerSec >= 1024L * 1024L -> "%.1f MB/s".format(bytesPerSec.toDouble() / (1024 * 1024))
             bytesPerSec >= 1024L -> "%.1f KB/s".format(bytesPerSec.toDouble() / 1024)
@@ -426,11 +1078,104 @@ class BackupRepository(
         }
     }
 
-    /*
-     * GOOGLE DRIVE CLOUD HOOK NOTE:
-     * To activate direct Google Drive Cloud backup:
-     * 1. Register OAuth 2.0 Client ID in Google Cloud Console with this app's SHA-1 and package name.
-     * 2. Add Google Sign-In & Google Drive API client dependencies.
-     * 3. Authenticate user with Scope: DRIVE_FILE and upload file stream using Drive.Files.create().
-     */
+    private fun formatTimeRemaining(seconds: Long, speedBytes: Long, remainingBytes: Long): String {
+        if (remainingBytes <= 0) return "Finishing..."
+        if (speedBytes <= 1024L || seconds <= 0) return "--"
+        return when {
+            seconds >= 3600 -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+            seconds >= 60 -> "${seconds / 60}m ${seconds % 60}s"
+            else -> "${seconds}s"
+        }
+    }
+}
+
+/**
+ * Streaming AES/GCM decryptor that never suppresses [AEADBadTagException] on wrong passwords.
+ */
+class GcmDecryptingInputStream(
+    private val rawIn: InputStream,
+    private val cipher: Cipher,
+    chunkSize: Int = 32768
+) : InputStream() {
+
+    private val encryptedBuffer = ByteArray(chunkSize)
+    private var decryptedBuffer: ByteArray = ByteArray(0)
+    private var decryptedOffset = 0
+    private var decryptedLength = 0
+    private var eofReached = false
+
+    override fun read(): Int {
+        val oneByte = ByteArray(1)
+        val n = read(oneByte, 0, 1)
+        return if (n == -1) -1 else oneByte[0].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        while (decryptedOffset >= decryptedLength) {
+            if (eofReached) return -1
+            if (!refillBuffer()) return -1
+        }
+        val available = decryptedLength - decryptedOffset
+        val toCopy = minOf(len, available)
+        System.arraycopy(decryptedBuffer, decryptedOffset, b, off, toCopy)
+        decryptedOffset += toCopy
+        return toCopy
+    }
+
+    private fun refillBuffer(): Boolean {
+        val bytesRead = rawIn.read(encryptedBuffer)
+        if (bytesRead == -1) {
+            eofReached = true
+            val finalBytes = try {
+                cipher.doFinal()
+            } catch (e: AEADBadTagException) {
+                throw IOException("GCM authentication tag verification failed", e)
+            } catch (e: BadPaddingException) {
+                throw IOException("Decryption failed due to invalid key or corrupted data", e)
+            }
+            if (finalBytes != null && finalBytes.isNotEmpty()) {
+                decryptedBuffer = finalBytes
+                decryptedOffset = 0
+                decryptedLength = finalBytes.size
+                return true
+            }
+            return false
+        }
+
+        val updated = cipher.update(encryptedBuffer, 0, bytesRead)
+        if (updated != null && updated.isNotEmpty()) {
+            decryptedBuffer = updated
+            decryptedOffset = 0
+            decryptedLength = updated.size
+            return true
+        }
+        // GCM buffers the last 16 tag bytes internally until EOF or subsequent chunks
+        return refillBuffer()
+    }
+
+    override fun close() {
+        rawIn.close()
+    }
+}
+
+class MovingAverageSpeed(private val windowDurationMs: Long = 4000L) {
+    private val samples = ArrayDeque<Pair<Long, Long>>() // timestampMs, totalBytes
+
+    fun record(timestampMs: Long, totalBytes: Long) {
+        samples.addLast(Pair(timestampMs, totalBytes))
+        while (samples.size > 1 && timestampMs - samples.first().first > windowDurationMs) {
+            samples.removeFirst()
+        }
+    }
+
+    fun getSpeedBytesPerSec(): Long {
+        if (samples.size < 2) return 0L
+        val oldest = samples.first()
+        val newest = samples.last()
+        val durationMs = newest.first - oldest.first
+        if (durationMs <= 200) return 0L
+        val bytes = newest.second - oldest.second
+        return (bytes.toDouble() / (durationMs.toDouble() / 1000.0)).toLong().coerceAtLeast(0L)
+    }
 }

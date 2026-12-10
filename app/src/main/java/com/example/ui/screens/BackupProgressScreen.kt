@@ -24,9 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Speed
@@ -92,22 +93,26 @@ fun BackupProgressScreen(
     val currentFileName by viewModel.currentFileName.collectAsState()
     val currentSpeed by viewModel.currentSpeed.collectAsState()
     val timeRemaining by viewModel.timeRemaining.collectAsState()
+    val userSettings by viewModel.userSettings.collectAsState()
 
     val totalFiles = progressInfo.totalFiles.coerceAtLeast(1)
     val currentFiles = progressInfo.completedFiles.coerceAtMost(totalFiles)
-    val totalGB = (viewModel.deviceStorage.value.usedGB * 0.1f).coerceAtLeast(0.5f)
-    val currentGB = String.format("%.1f", (progress / 100f) * totalGB)
+    val totalBytes = progressInfo.totalBytes
+    val processedBytes = progressInfo.processedBytes
 
-    val timeLeftText = if (isComplete) "Finished" else timeRemaining
-    val speedText = if (isPaused) "Paused" else if (isComplete) "Complete" else currentSpeed
-    val statusText = if (isPaused) "Paused" else if (isComplete) "Finished" else "Backing up"
+    val isError = progressInfo.isError
+    val timeLeftText = if (isComplete) (if (isError) "Stopped" else "Finished") else timeRemaining
+    val speedText = if (isPaused) "Paused" else if (isComplete) (if (isError) "Stopped" else "Complete") else currentSpeed
+    val statusText = if (isPaused) "Paused" else if (isComplete) (if (isError) "Stopped" else "Finished") else "Backing up"
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Text(
-                        text = if (isComplete) "Backup Complete" else "Backing Up...",
+                        text = if (isComplete) {
+                            if (isError) "Backup Stopped" else "Backup Complete"
+                        } else "Backing Up...",
                         style = MaterialTheme.typography.titleLarge.copy(
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
@@ -117,7 +122,9 @@ fun BackupProgressScreen(
                 navigationIcon = {
                     IconButton(
                         onClick = {
-                            viewModel.cancelBackup()
+                            if (isComplete) {
+                                viewModel.resetBackupProgress()
+                            }
                             navController.popBackStack()
                         },
                         modifier = Modifier.testTag("progress_back_button")
@@ -187,10 +194,10 @@ fun BackupProgressScreen(
                             )
                         )
                         Text(
-                            text = if (isPaused) "PAUSED" else if (isComplete) "COMPLETED" else "PROCESSING",
+                            text = if (isPaused) "PAUSED" else if (isComplete) (if (isError) "STOPPED" else "COMPLETED") else "PROCESSING",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
-                                color = if (isPaused) Color(0xFFE17055) else if (isComplete) SuccessGreen else AccentCyan,
+                                color = if (isPaused) Color(0xFFE17055) else if (isComplete) (if (isError) ErrorRed else SuccessGreen) else AccentCyan,
                                 letterSpacing = 2.sp
                             )
                         )
@@ -210,7 +217,7 @@ fun BackupProgressScreen(
                         )
                     )
                     Text(
-                        text = "$currentGB GB / $totalGB GB transferred",
+                        text = "${formatBytes(processedBytes)} / ${formatBytes(totalBytes)} transferred",
                         style = MaterialTheme.typography.bodyMedium.copy(
                             color = TextSecondary
                         )
@@ -267,7 +274,7 @@ fun BackupProgressScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.InsertDriveFile,
+                                    imageVector = Icons.AutoMirrored.Filled.InsertDriveFile,
                                     contentDescription = null,
                                     tint = PrimaryPurple,
                                     modifier = Modifier.size(18.dp)
@@ -362,16 +369,17 @@ fun BackupProgressScreen(
                     }
                 }
 
-                // 6. Success Overlay when complete
+                // 6. Completion or Error/Cancelled Card
                 AnimatedVisibility(
                     visible = isComplete,
                     enter = fadeIn() + scaleIn()
                 ) {
+                    val accentColor = if (isError) ErrorRed else SuccessGreen
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(20.dp),
                         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                        border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(SuccessGreen, Color.Transparent)))
+                        border = CardDefaults.outlinedCardBorder().copy(brush = Brush.linearGradient(listOf(accentColor, Color.Transparent)))
                     ) {
                         Box(
                             modifier = Modifier
@@ -387,27 +395,52 @@ fun BackupProgressScreen(
                                     modifier = Modifier
                                         .size(64.dp)
                                         .clip(CircleShape)
-                                        .background(Color(0xFF163E32)),
+                                        .background(if (isError) Color(0xFF3E1824) else Color(0xFF163E32)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Filled.CheckCircle,
-                                        contentDescription = "Success",
-                                        tint = SuccessGreen,
+                                        imageVector = if (isError) Icons.Filled.ErrorOutline else Icons.Filled.CheckCircle,
+                                        contentDescription = if (isError) "Stopped" else "Success",
+                                        tint = accentColor,
                                         modifier = Modifier.size(40.dp)
                                     )
                                 }
 
+                                val record = progressInfo.lastRecord
+                                val isUpToDateSmart = !isError && record == null && progressInfo.errorMessage != null
+
                                 Text(
-                                    text = "Backup Complete!",
+                                    text = when {
+                                        isError && progressInfo.errorMessage?.contains("cancel", ignoreCase = true) == true -> "Backup Cancelled"
+                                        isError -> "Backup Failed"
+                                        isUpToDateSmart -> "Already Up to Date!"
+                                        else -> "Backup Complete!"
+                                    },
                                     style = MaterialTheme.typography.titleLarge.copy(
                                         fontWeight = FontWeight.Bold,
                                         color = TextPrimary
                                     )
                                 )
 
+                                val summaryMessage = when {
+                                    isError -> progressInfo.errorMessage ?: "The backup operation was interrupted."
+                                    isUpToDateSmart -> progressInfo.errorMessage!!
+                                    else -> {
+                                        val finalCount = record?.fileCount ?: progressInfo.completedFiles
+                                        val finalSizeBytes = record?.sizeBytes ?: progressInfo.processedBytes
+                                        val finalSizeText = formatBytes(finalSizeBytes)
+                                        val destinationText = if (record?.destinationType == "Cloud") {
+                                            "cloud storage"
+                                        } else {
+                                            val customName = userSettings.defaultBackupPathName
+                                            if (customName.isNotBlank() && !customName.contains("Not set")) customName else "local storage"
+                                        }
+                                        "Successfully backed up $finalCount files ($finalSizeText) to $destinationText."
+                                    }
+                                }
+
                                 Text(
-                                    text = "Successfully backed up 3,420 files (5.8 GB) to encrypted cloud storage.",
+                                    text = summaryMessage,
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         color = TextSecondary
                                     ),
@@ -419,7 +452,7 @@ fun BackupProgressScreen(
                                 GradientButton(
                                     text = "Done",
                                     onClick = {
-                                        viewModel.cancelBackup()
+                                        viewModel.resetBackupProgress()
                                         navController.popBackStack(Screen.Home.route, inclusive = false)
                                     },
                                     modifier = Modifier.fillMaxWidth(),
@@ -477,5 +510,16 @@ fun StatBox(
                 style = MaterialTheme.typography.labelSmall.copy(color = TextSecondary)
             )
         }
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes <= 0) return "0 B"
+    val df = java.text.DecimalFormat("#.#")
+    return when {
+        bytes >= 1024L * 1024L * 1024L -> "${df.format(bytes.toDouble() / (1024L * 1024L * 1024L))} GB"
+        bytes >= 1024L * 1024L -> "${df.format(bytes.toDouble() / (1024L * 1024L))} MB"
+        bytes >= 1024L -> "${df.format(bytes.toDouble() / 1024L)} KB"
+        else -> "$bytes B"
     }
 }

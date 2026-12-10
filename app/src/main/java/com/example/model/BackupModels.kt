@@ -61,7 +61,9 @@ data class FileItem(
     val type: String = "Document",
     val uriString: String = "",
     val sizeBytes: Long = 0L,
-    val mimeType: String = "*/*"
+    val mimeType: String = "*/*",
+    val lastModified: Long = 0L,
+    val relativePath: String = ""
 )
 
 data class CleanerCategoryItem(
@@ -82,9 +84,13 @@ data class StorageCategoryStat(
     val sizeBytes: Long = 0L
 )
 
+enum class ConflictResolution {
+    SKIP, REPLACE, KEEP_BOTH
+}
+
 data class BackupOptionsState(
     val compress: Boolean = true,
-    val encrypt: Boolean = true,
+    val encrypt: Boolean = false,
     val passwordProtect: Boolean = false,
     val skipDuplicates: Boolean = true
 )

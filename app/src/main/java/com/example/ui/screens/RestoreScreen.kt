@@ -25,6 +25,9 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Storage
+import android.content.Intent
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -35,6 +38,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -61,7 +65,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.example.model.BackupItem
 import com.example.model.Screen
@@ -75,6 +82,14 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.viewmodel.BackupViewModel
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.documentfile.provider.DocumentFile
+import com.example.model.ConflictResolution
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,9 +110,32 @@ fun RestoreScreen(
         else -> allBackups
     }
 
+    val restoreProgress by viewModel.restoreProgressInfo.collectAsState()
+    var restoreResultDialog by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
     var selectedBackupForDetails by remember { mutableStateOf<BackupItem?>(null) }
     var restoreTargetBackup by remember { mutableStateOf<BackupItem?>(null) }
-    var restorePasswordInput by remember { mutableStateOf("backup123") }
+    var restorePasswordInput by remember { mutableStateOf("") }
+    var showRestorePassword by remember { mutableStateOf(false) }
+    var selectedConflictResolution by remember { mutableStateOf(ConflictResolution.KEEP_BOTH) }
+    var chosenRestoreTreeUri by remember { mutableStateOf<String?>(null) }
+    var chosenRestoreDirName by remember { mutableStateOf("Downloads/StorageBackupRestored") }
+
+    val restoreFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, flags)
+            } catch (_: Exception) {}
+            val doc = DocumentFile.fromTreeUri(context, uri)
+            val name = doc?.name ?: uri.lastPathSegment ?: "Chosen Folder"
+            chosenRestoreDirName = name
+            chosenRestoreTreeUri = uri.toString()
+            Toast.makeText(context, "Restore folder: $name", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -186,16 +224,7 @@ fun RestoreScreen(
                         RestoreBackupCard(
                             item = backup,
                             onRestore = {
-                                if (backup.isEncrypted) {
-                                    restoreTargetBackup = backup
-                                } else {
-                                    Toast.makeText(context, "Restoring '${backup.name}'...", Toast.LENGTH_SHORT).show()
-                                    viewModel.restoreBackup(backup.id, "") { success, msg ->
-                                        (context as? android.app.Activity)?.runOnUiThread {
-                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                        }
-                                    }
-                                }
+                                restoreTargetBackup = backup
                             },
                             onDelete = {
                                 viewModel.deleteBackup(backup.id)
@@ -274,7 +303,7 @@ fun RestoreScreen(
                         Text("Date Created: ${item.dateTime}", color = TextSecondary)
                         Text("Total Files: ${item.fileCount}", color = TextSecondary)
                         Text("Total Archive Size: ${item.size}", color = TextSecondary)
-                        Text("Encryption: AES-256 Enabled", color = TextSecondary)
+                        Text("Encryption: ${if (item.isEncrypted) "AES-256 GCM Enabled" else "Not Encrypted"}", color = TextSecondary)
                     }
                 },
                 confirmButton = {
@@ -286,14 +315,16 @@ fun RestoreScreen(
             )
         }
 
-        // Password Prompt Dialog for Encrypted Restore
+        // Restore Options Dialog (Destination, Conflict Policy, Password)
         if (restoreTargetBackup != null) {
             val target = restoreTargetBackup!!
+            val canSubmit = !target.isEncrypted || restorePasswordInput.isNotBlank()
+
             AlertDialog(
                 onDismissRequest = { restoreTargetBackup = null },
                 title = {
                     Text(
-                        text = "Enter Decryption Password",
+                        text = "Restore '${target.name}'",
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
@@ -301,24 +332,84 @@ fun RestoreScreen(
                     )
                 },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "This backup '${target.name}' is encrypted with AES-256 GCM. Enter the master password used to encrypt it:",
-                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
-                        )
-                        OutlinedTextField(
-                            value = restorePasswordInput,
-                            onValueChange = { restorePasswordInput = it },
-                            label = { Text("Master Password") },
-                            singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = PrimaryPurple,
-                                unfocusedBorderColor = OutlineColor,
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // 1. Destination folder selection
+                        Text("Restore Location:", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = chosenRestoreDirName,
+                                style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary),
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1
+                            )
+                            TextButton(onClick = { restoreFolderLauncher.launch(null) }) {
+                                Text("Change", color = PrimaryPurple, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        // 2. Conflict policy
+                        Text("On Name Conflict:", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                ConflictResolution.KEEP_BOTH to "Keep Both",
+                                ConflictResolution.REPLACE to "Replace",
+                                ConflictResolution.SKIP to "Skip"
+                            ).forEach { (policy, label) ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clickable { selectedConflictResolution = policy }
+                                        .padding(vertical = 4.dp)
+                                ) {
+                                    RadioButton(
+                                        selected = selectedConflictResolution == policy,
+                                        onClick = { selectedConflictResolution = policy },
+                                        colors = RadioButtonDefaults.colors(selectedColor = PrimaryPurple)
+                                    )
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.bodySmall.copy(color = TextPrimary),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        // 3. Password input if encrypted
+                        if (target.isEncrypted) {
+                            Text(
+                                text = "Master Password (AES-256 GCM):",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            OutlinedTextField(
+                                value = restorePasswordInput,
+                                onValueChange = { restorePasswordInput = it },
+                                label = { Text("Enter Master Password") },
+                                singleLine = true,
+                                visualTransformation = if (showRestorePassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showRestorePassword = !showRestorePassword }) {
+                                        Icon(
+                                            imageVector = if (showRestorePassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                            contentDescription = if (showRestorePassword) "Hide password" else "Show password",
+                                            tint = TextSecondary
+                                        )
+                                    }
+                                },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = PrimaryPurple,
+                                    unfocusedBorderColor = OutlineColor,
+                                    focusedTextColor = TextPrimary,
+                                    unfocusedTextColor = TextPrimary
+                                ),
+                                modifier = Modifier.fillMaxWidth().testTag("restore_password_input")
+                            )
+                        }
                     }
                 },
                 confirmButton = {
@@ -326,22 +417,102 @@ fun RestoreScreen(
                         onClick = {
                             val pwd = restorePasswordInput
                             val bId = target.id
+                            val treeUri = chosenRestoreTreeUri
+                            val conflict = selectedConflictResolution
                             restoreTargetBackup = null
-                            Toast.makeText(context, "Decrypting and restoring files...", Toast.LENGTH_SHORT).show()
-                            viewModel.restoreBackup(bId, pwd) { success, msg ->
+                            restorePasswordInput = ""
+                            showRestorePassword = false
+                            viewModel.restoreBackup(
+                                recordId = bId,
+                                password = pwd,
+                                customRestoreDir = null,
+                                customRestoreTreeUri = treeUri,
+                                conflictResolution = conflict
+                            ) { success, msg ->
                                 (context as? android.app.Activity)?.runOnUiThread {
-                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    restoreResultDialog = success to msg
                                 }
                             }
                         },
+                        enabled = canSubmit,
                         colors = ButtonDefaults.buttonColors(containerColor = PrimaryPurple)
                     ) {
                         Text("Restore Now", color = Color.White)
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { restoreTargetBackup = null }) {
+                    TextButton(onClick = {
+                        restoreTargetBackup = null
+                        restorePasswordInput = ""
+                        showRestorePassword = false
+                    }) {
                         Text("Cancel", color = TextSecondary)
+                    }
+                },
+                containerColor = SurfaceDark
+            )
+        }
+
+        // Live Restore Progress Dialog
+        if (restoreProgress.isRestoring) {
+            val total = restoreProgress.totalFiles.coerceAtLeast(1)
+            val fraction = (restoreProgress.completedFiles.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+            AlertDialog(
+                onDismissRequest = {},
+                title = {
+                    Text(
+                        text = "Restoring Backup...",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "${restoreProgress.completedFiles} / $total files",
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier.fillMaxWidth().height(6.dp),
+                            color = PrimaryPurple,
+                            trackColor = Color(0xFF261F44)
+                        )
+                        Text(
+                            text = restoreProgress.currentFileName,
+                            color = TextSecondary,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1
+                        )
+                    }
+                },
+                confirmButton = {},
+                containerColor = SurfaceDark
+            )
+        }
+
+        // Restore Result Dialog (clear feedback on success or wrong password)
+        if (restoreResultDialog != null) {
+            val (success, message) = restoreResultDialog!!
+            AlertDialog(
+                onDismissRequest = { restoreResultDialog = null },
+                title = {
+                    Text(
+                        text = if (success) "Restore Complete" else "Restore Failed",
+                        color = if (success) TextPrimary else ErrorRed,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = message,
+                        color = TextSecondary
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { restoreResultDialog = null }) {
+                        Text("OK", color = PrimaryPurple, fontWeight = FontWeight.Bold)
                     }
                 },
                 containerColor = SurfaceDark
